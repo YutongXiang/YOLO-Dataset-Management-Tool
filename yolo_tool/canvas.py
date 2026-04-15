@@ -1,0 +1,840 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QImage,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QWheelEvent,
+)
+from PyQt6.QtWidgets import QWidget
+
+from .models import Annotation, AnnotationType, ClassDef, Keypoint
+from .yolo_io import copy_annotations
+
+
+class AnnotationCanvas(QWidget):
+    annotations_changed = pyqtSignal(list)
+    status_message = pyqtSignal(str)
+    selection_changed = pyqtSignal(int)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setMinimumSize(640, 480)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
+
+        self.image_path: Path | None = None
+        self.image_size = (0, 0)
+        self._rgb_image = None
+        self._pixmap = QPixmap()
+        self.annotations: list[Annotation] = []
+        self.classes: list[ClassDef] = []
+        self.current_class_id = 0
+        self.current_tool = "select"
+        self.pose_keypoint_count = 17
+        self._box_creation_armed = False
+
+        self.scale_factor = 1.0
+        self.offset = QPointF(0.0, 0.0)
+        self._fit_pending = False
+
+        self._selected_indices: set[int] = set()
+        self._hover_ann_index = -1
+        self._hover_mode: str | None = None
+        self._hover_handle_index = -1
+        self._drag_mode: str | None = None
+        self._drag_ann_index = -1
+        self._drag_handle_index = -1
+        self._drag_start_image = QPointF()
+        self._last_pan_pos = QPointF()
+        self._selection_rect: QRectF | None = None
+        self._temp_box: QRectF | None = None
+        self._current_polygon: list[tuple[float, float]] = []
+        self._pose_box: QRectF | None = None
+        self._pose_keypoints: list[Keypoint] = []
+        self._cursor_image_pos = QPointF()
+
+        self._history: list[list[Annotation]] = []
+        self._history_index = -1
+        self._drag_dirty = False
+
+    def set_classes(self, classes: list[ClassDef]) -> None:
+        self.classes = classes
+        if classes and self.current_class_id not in {item.class_id for item in classes}:
+            self.current_class_id = classes[0].class_id
+        self.update()
+
+    def set_current_class_id(self, class_id: int) -> None:
+        self.current_class_id = class_id
+
+    def set_pose_keypoint_count(self, count: int) -> None:
+        self.pose_keypoint_count = count
+
+    def has_selection(self) -> bool:
+        return bool(self._selected_indices)
+
+    def selected_class_id(self) -> int:
+        if not self._selected_indices:
+            return -1
+        index = next(iter(self._selected_indices))
+        if 0 <= index < len(self.annotations):
+            return int(self.annotations[index].class_id)
+        return -1
+
+    def set_selected_annotations_class(self, class_id: int) -> bool:
+        if not self._selected_indices:
+            return False
+        changed = False
+        for index in sorted(self._selected_indices):
+            if 0 <= index < len(self.annotations) and self.annotations[index].class_id != class_id:
+                self.annotations[index].class_id = class_id
+                changed = True
+        if changed:
+            self._commit_history("已更新选中标注类别。")
+        else:
+            self._emit_selection_changed()
+            self.update()
+        return changed
+
+    def set_tool(self, tool: str) -> None:
+        self.current_tool = tool
+        self._box_creation_armed = False
+        self.cancel_temporary_state()
+        if tool == "segment":
+            self.status_message.emit("分割模式：左键逐点绘制，右键/双击/Enter 完成。")
+        elif tool == "pose":
+            self.status_message.emit("姿态模式：默认左键拖动画布，按 W 后拖出框，再依次点击关键点。")
+        elif tool == "detect":
+            self.status_message.emit("检测模式：默认左键拖动画布，按 W 后拖拽创建新框。")
+        else:
+            self.status_message.emit("选择模式：点击框体选中并拖拽编辑，空白处左键拖动画布。")
+        self.update()
+
+    def arm_box_creation(self) -> bool:
+        if self.current_tool not in {"detect", "pose"}:
+            return False
+        if self.current_tool == "pose" and self._pose_box is not None:
+            return False
+        self._box_creation_armed = True
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        if self.current_tool == "detect":
+            self.status_message.emit("已进入新建检测框状态：请左键拖拽创建一个新框。")
+        else:
+            self.status_message.emit("已进入新建姿态框状态：请左键拖拽创建框。")
+        self.update()
+        return True
+
+    def load_image(self, image_path: Path, annotations: list[Annotation]) -> None:
+        self.image_path = image_path
+        if not image_path or not image_path.exists():
+            self.clear_view()
+            return
+        raw = cv2.imread(str(image_path))
+        if raw is None:
+            self.clear_view()
+            return
+        rgb = cv2.cvtColor(raw, cv2.COLOR_BGR2RGB)
+        self._rgb_image = rgb
+        height, width, _ = rgb.shape
+        self.image_size = (width, height)
+        image = QImage(rgb.data, width, height, rgb.strides[0], QImage.Format.Format_RGB888)
+        self._pixmap = QPixmap.fromImage(image.copy())
+        self.annotations = copy_annotations(annotations)
+        self._selected_indices.clear()
+        self.cancel_temporary_state()
+        self._history = [copy_annotations(self.annotations)]
+        self._history_index = 0
+        self._fit_pending = True
+        self._box_creation_armed = False
+        self._emit_selection_changed()
+        self.update()
+
+    def clear_view(self) -> None:
+        self.image_path = None
+        self.image_size = (0, 0)
+        self._rgb_image = None
+        self._pixmap = QPixmap()
+        self.annotations = []
+        self._selected_indices.clear()
+        self.cancel_temporary_state()
+        self._history = [[]]
+        self._history_index = 0
+        self._box_creation_armed = False
+        self._emit_selection_changed()
+        self.update()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._fit_pending and not self._pixmap.isNull():
+            self.fit_to_window()
+
+    def fit_to_window(self) -> None:
+        if self._pixmap.isNull():
+            return
+        width, height = self.image_size
+        scale_x = (self.width() - 20) / max(width, 1)
+        scale_y = (self.height() - 20) / max(height, 1)
+        self.scale_factor = max(0.05, min(scale_x, scale_y))
+        self.offset = QPointF(
+            (self.width() - width * self.scale_factor) / 2.0,
+            (self.height() - height * self.scale_factor) / 2.0,
+        )
+        self._fit_pending = False
+        self.update()
+
+    def zoom(self, factor: float, anchor: QPointF | None = None) -> None:
+        if self._pixmap.isNull():
+            return
+        old_scale = self.scale_factor
+        self.scale_factor = max(0.05, min(20.0, self.scale_factor * factor))
+        if anchor is None:
+            anchor = QPointF(self.width() / 2.0, self.height() / 2.0)
+        image_before = self.widget_to_image(anchor, old_scale)
+        self.offset = QPointF(
+            anchor.x() - image_before.x() * self.scale_factor,
+            anchor.y() - image_before.y() * self.scale_factor,
+        )
+        self.update()
+
+    def reset_zoom(self) -> None:
+        self.fit_to_window()
+
+    def get_annotations(self) -> list[Annotation]:
+        return copy_annotations(self.annotations)
+
+    def clear_annotations(self) -> None:
+        if not self.annotations:
+            return
+        self.annotations = []
+        self._selected_indices.clear()
+        self._commit_history("已清空当前图片标注。")
+
+    def delete_selected(self) -> None:
+        if not self._selected_indices:
+            return
+        self.annotations = [ann for index, ann in enumerate(self.annotations) if index not in self._selected_indices]
+        self._selected_indices.clear()
+        self._commit_history("已删除选中标注。")
+
+    def undo(self) -> None:
+        if self._history_index <= 0:
+            return
+        self._history_index -= 1
+        self.annotations = copy_annotations(self._history[self._history_index])
+        self._selected_indices.clear()
+        self.update()
+        self._emit_selection_changed()
+        self.annotations_changed.emit(copy_annotations(self.annotations))
+        self.status_message.emit("已撤销。")
+
+    def redo(self) -> None:
+        if self._history_index >= len(self._history) - 1:
+            return
+        self._history_index += 1
+        self.annotations = copy_annotations(self._history[self._history_index])
+        self._selected_indices.clear()
+        self.update()
+        self._emit_selection_changed()
+        self.annotations_changed.emit(copy_annotations(self.annotations))
+        self.status_message.emit("已重做。")
+
+    def cancel_temporary_state(self) -> None:
+        self._drag_mode = None
+        self._drag_ann_index = -1
+        self._drag_handle_index = -1
+        self._drag_dirty = False
+        self._selection_rect = None
+        self._temp_box = None
+        self._current_polygon = []
+        self._pose_box = None
+        self._pose_keypoints = []
+        self._hover_ann_index = -1
+        self._hover_mode = None
+        self._hover_handle_index = -1
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#10151d"))
+        if self._pixmap.isNull():
+            painter.setPen(QColor("#cdd6f4"))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "请先加载数据集")
+            return
+
+        painter.save()
+        painter.translate(self.offset)
+        painter.scale(self.scale_factor, self.scale_factor)
+        painter.drawPixmap(0, 0, self._pixmap)
+
+        for index, ann in enumerate(self.annotations):
+            selected = index in self._selected_indices
+            hovered = index == self._hover_ann_index
+            self._draw_annotation(painter, ann, selected, hovered)
+        self._draw_temporary_items(painter)
+        painter.restore()
+
+        if self._selection_rect is not None:
+            pen = QPen(QColor("#ffd43b"), 1, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(self.image_rect_to_widget(self._selection_rect))
+        self._draw_creation_hint(painter)
+
+    def _draw_annotation(self, painter: QPainter, ann: Annotation, selected: bool, hovered: bool) -> None:
+        color = self._class_color(ann.class_id)
+        pen = QPen(color, max(1.0 / self.scale_factor, 1.0))
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        x1, y1, x2, y2 = ann.box
+        rect = QRectF(x1, y1, x2 - x1, y2 - y1).normalized()
+
+        if ann.ann_type in (AnnotationType.DETECT, AnnotationType.POSE):
+            painter.drawRect(rect)
+
+        if ann.ann_type == AnnotationType.SEGMENT and ann.polygon:
+            polygon = QPolygonF([QPointF(x, y) for x, y in ann.polygon])
+            fill = QColor(color)
+            fill.setAlpha(60)
+            painter.setBrush(fill)
+            painter.drawPolygon(polygon)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        if ann.ann_type == AnnotationType.POSE:
+            for keypoint in ann.keypoints:
+                if keypoint.visible == 0:
+                    continue
+                painter.setBrush(color)
+                painter.drawEllipse(QPointF(keypoint.x, keypoint.y), 4.0 / self.scale_factor, 4.0 / self.scale_factor)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        self._draw_class_label(painter, rect, ann.class_id, color)
+
+        if selected or hovered:
+            select_pen = QPen(QColor("#ffffff"), max(1.0 / self.scale_factor, 1.0), Qt.PenStyle.DashLine)
+            painter.setPen(select_pen)
+            if selected:
+                painter.drawRect(rect)
+            for handle in self._ann_handles(ann):
+                painter.setBrush(QColor("#ffffff") if selected else QColor(color))
+                painter.drawRect(
+                    QRectF(
+                        handle.x() - 3.5 / self.scale_factor,
+                        handle.y() - 3.5 / self.scale_factor,
+                        7.0 / self.scale_factor,
+                        7.0 / self.scale_factor,
+                    )
+                )
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _draw_class_label(self, painter: QPainter, rect: QRectF, class_id: int, color: QColor) -> None:
+        class_name = self._class_name(class_id)
+        font = QFont(painter.font())
+        font.setPointSizeF(max(6.0 / self.scale_factor, 3.0))
+        painter.setFont(font)
+        label_text = f"{class_id}: {class_name}"
+        metrics = painter.fontMetrics()
+        text_width = metrics.horizontalAdvance(label_text)
+        text_height = metrics.height()
+        padding_x = 10.0 / self.scale_factor
+        padding_y = 4.0 / self.scale_factor
+        label_width = text_width + padding_x
+        label_height = text_height + padding_y
+        label_x = max(0.0, min(rect.left(), self.image_size[0] - label_width))
+        if rect.top() > label_height + 4.0 / self.scale_factor:
+            label_y = rect.top() - label_height - 3.0 / self.scale_factor
+        else:
+            label_y = max(0.0, min(self.image_size[1] - label_height, rect.top() + 3.0 / self.scale_factor))
+        label_rect = QRectF(
+            label_x,
+            label_y,
+            label_width,
+            label_height,
+        )
+        fill = QColor(color)
+        fill.setAlpha(220)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(fill)
+        painter.drawRoundedRect(label_rect, 3.0 / self.scale_factor, 3.0 / self.scale_factor)
+        painter.setPen(QColor("#ffffff"))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawText(
+            QRectF(
+                label_rect.left() + 5.0 / self.scale_factor,
+                label_rect.top(),
+                label_rect.width() - 6.0 / self.scale_factor,
+                label_rect.height(),
+            ),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            label_text,
+        )
+
+    def _draw_temporary_items(self, painter: QPainter) -> None:
+        temp_pen = QPen(QColor("#ffd43b"), max(1.0 / self.scale_factor, 1.0))
+        painter.setPen(temp_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if self._temp_box is not None:
+            painter.drawRect(self._temp_box)
+
+        if self._current_polygon:
+            polygon_points = [QPointF(x, y) for x, y in self._current_polygon]
+            for point in polygon_points:
+                painter.setBrush(QColor("#ffd43b"))
+                painter.drawEllipse(point, 3.5 / self.scale_factor, 3.5 / self.scale_factor)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            if len(polygon_points) > 1:
+                painter.drawPolyline(QPolygonF(polygon_points))
+            cursor_point = QPointF(self._cursor_image_pos.x(), self._cursor_image_pos.y())
+            if polygon_points:
+                painter.drawLine(polygon_points[-1], cursor_point)
+
+        if self._pose_box is not None:
+            painter.drawRect(self._pose_box)
+            for index, keypoint in enumerate(self._pose_keypoints, start=1):
+                if keypoint.visible == 0:
+                    continue
+                painter.setBrush(QColor("#ffd43b"))
+                painter.drawEllipse(QPointF(keypoint.x, keypoint.y), 4.0 / self.scale_factor, 4.0 / self.scale_factor)
+                painter.drawText(QPointF(keypoint.x + 5.0 / self.scale_factor, keypoint.y - 5.0 / self.scale_factor), str(index))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _draw_creation_hint(self, painter: QPainter) -> None:
+        if not self._box_creation_armed or self._temp_box is not None:
+            return
+        hint_color = QColor("#ffd43b")
+        painter.setPen(QPen(hint_color, 2, Qt.PenStyle.DashLine))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(self.rect().adjusted(6, 6, -6, -6), 10, 10)
+
+        text = "新建框模式：左键拖拽创建，Esc 取消"
+        if self.current_tool == "pose":
+            text = "新建姿态框模式：左键拖拽创建，Esc 取消"
+
+        font = QFont(painter.font())
+        font.setPointSize(max(font.pointSize(), 11))
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        hint_rect = QRectF(
+            (self.width() - metrics.horizontalAdvance(text) - 28) / 2.0,
+            16.0,
+            metrics.horizontalAdvance(text) + 28,
+            metrics.height() + 12,
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(15, 34, 56, 235))
+        painter.drawRoundedRect(hint_rect, 10, 10)
+        painter.setPen(hint_color)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawText(hint_rect, Qt.AlignmentFlag.AlignCenter, text)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        delta = 1.15 if event.angleDelta().y() > 0 else 0.87
+        self.zoom(delta, event.position())
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if self._pixmap.isNull():
+            return
+        self.setFocus()
+        image_pos = self.widget_to_image(event.position())
+        self._cursor_image_pos = image_pos
+
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self._drag_mode = "pan"
+            self._last_pan_pos = event.position()
+            return
+
+        if event.button() == Qt.MouseButton.LeftButton and self._can_edit_existing_annotation():
+            hit = self._hit_test(image_pos)
+            if hit is not None:
+                ann_index, mode, handle_index = hit
+                if ann_index not in self._selected_indices:
+                    self._selected_indices = {ann_index}
+                    self._emit_selection_changed()
+                self._drag_mode = mode
+                self._drag_ann_index = ann_index
+                self._drag_handle_index = handle_index
+                self._drag_start_image = image_pos
+                self._drag_dirty = False
+                self.update()
+                return
+
+        if self.current_tool == "detect" and event.button() == Qt.MouseButton.LeftButton and self._box_creation_armed:
+            self._drag_mode = "create_box"
+            self._drag_start_image = image_pos
+            self._temp_box = QRectF(image_pos, image_pos)
+            return
+
+        if self.current_tool == "segment":
+            if event.button() == Qt.MouseButton.RightButton:
+                self.finish_polygon()
+                return
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._current_polygon.append((image_pos.x(), image_pos.y()))
+                self.update()
+                return
+
+        if self.current_tool == "pose":
+            if self._pose_box is None and event.button() == Qt.MouseButton.LeftButton and self._box_creation_armed:
+                self._drag_mode = "create_pose_box"
+                self._drag_start_image = image_pos
+                self._temp_box = QRectF(image_pos, image_pos)
+                return
+            if self._pose_box is not None:
+                if event.button() == Qt.MouseButton.LeftButton:
+                    self._pose_keypoints.append(Keypoint(image_pos.x(), image_pos.y(), 2))
+                    self._check_pose_complete()
+                    self.update()
+                    return
+                if event.button() == Qt.MouseButton.RightButton:
+                    self._pose_keypoints.append(Keypoint(0.0, 0.0, 0))
+                    self._check_pose_complete()
+                    self.update()
+                    return
+
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._selected_indices.clear()
+            self._emit_selection_changed()
+            self._drag_mode = "pan"
+            self._last_pan_pos = event.position()
+            self.update()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._pixmap.isNull():
+            return
+        image_pos = self.widget_to_image(event.position())
+        self._cursor_image_pos = image_pos
+
+        if self._drag_mode == "pan":
+            delta = event.position() - self._last_pan_pos
+            self.offset += delta
+            self._last_pan_pos = event.position()
+            self.update()
+            return
+
+        if self._drag_mode in {"create_box", "create_pose_box"}:
+            self._temp_box = QRectF(self._drag_start_image, image_pos).normalized()
+            self.update()
+            return
+
+        if self._drag_mode == "marquee":
+            self._selection_rect = QRectF(self._drag_start_image, image_pos).normalized()
+            self.update()
+            return
+
+        if self._drag_ann_index >= 0 and self._drag_mode:
+            delta = image_pos - self._drag_start_image
+            self._apply_drag(self._drag_ann_index, self._drag_mode, self._drag_handle_index, image_pos, delta)
+            self._drag_start_image = image_pos
+            self._drag_dirty = True
+            self.update()
+            return
+        self._update_hover_state(image_pos)
+        self.update()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._pixmap.isNull():
+            return
+        image_pos = self.widget_to_image(event.position())
+        if self._drag_mode == "create_box" and self._temp_box is not None:
+            if self._temp_box.width() > 4 and self._temp_box.height() > 4:
+                self.annotations.append(
+                    Annotation(
+                        ann_type=AnnotationType.DETECT,
+                        class_id=self.current_class_id,
+                        box=(self._temp_box.left(), self._temp_box.top(), self._temp_box.right(), self._temp_box.bottom()),
+                    )
+                )
+                self._selected_indices = {len(self.annotations) - 1}
+                self._box_creation_armed = False
+                self._commit_history("检测框已保存。")
+            else:
+                self._temp_box = None
+                self._drag_mode = None
+                self._box_creation_armed = False
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self.update()
+            return
+
+        if self._drag_mode == "create_pose_box" and self._temp_box is not None:
+            if self._temp_box.width() > 4 and self._temp_box.height() > 4:
+                self._pose_box = QRectF(self._temp_box)
+                self._temp_box = None
+                self._drag_mode = None
+                self._box_creation_armed = False
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self.status_message.emit(f"请继续点击 {self.pose_keypoint_count} 个关键点，右键可跳过。")
+                self.update()
+            else:
+                self._box_creation_armed = False
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self.cancel_temporary_state()
+            return
+
+        if self._drag_mode == "marquee" and self._selection_rect is not None:
+            selected = set()
+            for index, ann in enumerate(self.annotations):
+                if self._selection_rect.intersects(self._ann_rect(ann)):
+                    selected.add(index)
+            self._selected_indices = selected
+            self._emit_selection_changed()
+            self._selection_rect = None
+            self._drag_mode = None
+            self.update()
+            return
+
+        if self._drag_ann_index >= 0 and self._drag_mode not in {"pan", "marquee"}:
+            self._drag_mode = None
+            self._drag_ann_index = -1
+            self._drag_handle_index = -1
+            if self._drag_dirty:
+                self._commit_history("标注已更新。")
+            else:
+                self._drag_dirty = False
+                self.update()
+            return
+
+        self._drag_mode = None
+        self._drag_ann_index = -1
+        self._drag_handle_index = -1
+        self._cursor_image_pos = image_pos
+        self._update_hover_state(image_pos)
+        self.update()
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if self.current_tool == "segment" and event.button() == Qt.MouseButton.LeftButton:
+            self.finish_polygon()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.current_tool == "segment":
+            self.finish_polygon()
+            return
+        if event.key() == Qt.Key.Key_W:
+            if not self.arm_box_creation():
+                self.status_message.emit("当前模式无需按 W 新建框，或姿态框尚未完成。")
+            return
+        if event.key() == Qt.Key.Key_Escape:
+            self._box_creation_armed = False
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.cancel_temporary_state()
+            self.status_message.emit("已取消当前临时操作。")
+            return
+        if event.key() == Qt.Key.Key_Delete:
+            self.delete_selected()
+            return
+        super().keyPressEvent(event)
+
+    def finish_polygon(self) -> None:
+        if len(self._current_polygon) < 3:
+            self._current_polygon = []
+            self.update()
+            return
+        xs = [point[0] for point in self._current_polygon]
+        ys = [point[1] for point in self._current_polygon]
+        self.annotations.append(
+            Annotation(
+                ann_type=AnnotationType.SEGMENT,
+                class_id=self.current_class_id,
+                box=(min(xs), min(ys), max(xs), max(ys)),
+                polygon=list(self._current_polygon),
+            )
+        )
+        self._selected_indices = {len(self.annotations) - 1}
+        self._emit_selection_changed()
+        self._current_polygon = []
+        self._commit_history("分割标注已保存。")
+
+    def _check_pose_complete(self) -> None:
+        if self._pose_box is None:
+            return
+        if len(self._pose_keypoints) < self.pose_keypoint_count:
+            self.status_message.emit(f"姿态关键点进度：{len(self._pose_keypoints)}/{self.pose_keypoint_count}")
+            return
+        self.annotations.append(
+            Annotation(
+                ann_type=AnnotationType.POSE,
+                class_id=self.current_class_id,
+                box=(self._pose_box.left(), self._pose_box.top(), self._pose_box.right(), self._pose_box.bottom()),
+                keypoints=[Keypoint(item.x, item.y, item.visible) for item in self._pose_keypoints],
+            )
+        )
+        self._selected_indices = {len(self.annotations) - 1}
+        self._emit_selection_changed()
+        self._pose_box = None
+        self._pose_keypoints = []
+        self._commit_history("姿态标注已保存。")
+
+    def _apply_drag(
+        self,
+        ann_index: int,
+        mode: str,
+        handle_index: int,
+        image_pos: QPointF,
+        delta: QPointF,
+    ) -> None:
+        if ann_index >= len(self.annotations):
+            return
+        if mode == "move_ann":
+            targets = sorted(self._selected_indices or {ann_index})
+            for target_index in targets:
+                ann = self.annotations[target_index]
+                x1, y1, x2, y2 = ann.box
+                ann.box = (x1 + delta.x(), y1 + delta.y(), x2 + delta.x(), y2 + delta.y())
+                if ann.polygon:
+                    ann.polygon = [(x + delta.x(), y + delta.y()) for x, y in ann.polygon]
+                if ann.keypoints:
+                    for keypoint in ann.keypoints:
+                        if keypoint.visible == 0:
+                            continue
+                        keypoint.x += delta.x()
+                        keypoint.y += delta.y()
+            return
+
+        ann = self.annotations[ann_index]
+        if mode == "resize_box":
+            rect = self._ann_rect(ann)
+            anchors = {
+                0: rect.bottomRight(),
+                1: rect.bottomLeft(),
+                2: rect.topLeft(),
+                3: rect.topRight(),
+            }
+            anchor = anchors.get(handle_index, rect.bottomRight())
+            left = min(anchor.x(), image_pos.x())
+            top = min(anchor.y(), image_pos.y())
+            right = max(anchor.x(), image_pos.x())
+            bottom = max(anchor.y(), image_pos.y())
+            ann.box = (left, top, right, bottom)
+            return
+        if mode == "move_polygon_vertex" and 0 <= handle_index < len(ann.polygon):
+            ann.polygon[handle_index] = (image_pos.x(), image_pos.y())
+            xs = [point[0] for point in ann.polygon]
+            ys = [point[1] for point in ann.polygon]
+            ann.box = (min(xs), min(ys), max(xs), max(ys))
+            return
+        if mode == "move_keypoint" and 0 <= handle_index < len(ann.keypoints):
+            ann.keypoints[handle_index].x = image_pos.x()
+            ann.keypoints[handle_index].y = image_pos.y()
+
+    def _ann_rect(self, ann: Annotation) -> QRectF:
+        x1, y1, x2, y2 = ann.box
+        return QRectF(x1, y1, x2 - x1, y2 - y1).normalized()
+
+    def _hit_test(self, point: QPointF) -> tuple[int, str, int] | None:
+        for index in list(self._selected_indices) + [item for item in range(len(self.annotations)) if item not in self._selected_indices]:
+            ann = self.annotations[index]
+            if ann.ann_type == AnnotationType.SEGMENT:
+                for handle_index, handle_point in enumerate(self._ann_handles(ann)):
+                    if self._point_near(point, handle_point):
+                        return index, "move_polygon_vertex", handle_index
+            else:
+                for handle_index, handle_point in enumerate(self._ann_handles(ann)[:4]):
+                    if self._point_near(point, handle_point):
+                        return index, "resize_box", handle_index
+                if ann.ann_type == AnnotationType.POSE:
+                    for keypoint_index, keypoint in enumerate(ann.keypoints):
+                        if keypoint.visible != 0 and self._point_near(point, QPointF(keypoint.x, keypoint.y)):
+                            return index, "move_keypoint", keypoint_index
+            if self._annotation_contains(ann, point):
+                return index, "move_ann", -1
+        return None
+
+    def _ann_handles(self, ann: Annotation) -> list[QPointF]:
+        rect = self._ann_rect(ann)
+        handles = [
+            rect.topLeft(),
+            rect.topRight(),
+            rect.bottomRight(),
+            rect.bottomLeft(),
+        ]
+        if ann.ann_type == AnnotationType.SEGMENT:
+            return [QPointF(x, y) for x, y in ann.polygon]
+        if ann.ann_type == AnnotationType.POSE:
+            return handles + [QPointF(item.x, item.y) for item in ann.keypoints if item.visible != 0]
+        return handles
+
+    def _annotation_contains(self, ann: Annotation, point: QPointF) -> bool:
+        if ann.ann_type in (AnnotationType.DETECT, AnnotationType.POSE):
+            return self._ann_rect(ann).contains(point)
+        if ann.polygon:
+            path = QPainterPath()
+            polygon = QPolygonF([QPointF(x, y) for x, y in ann.polygon])
+            path.addPolygon(polygon)
+            return path.contains(point)
+        return False
+
+    def _point_near(self, point: QPointF, target: QPointF) -> bool:
+        radius = max(9.0 / self.scale_factor, 6.0)
+        return (point.x() - target.x()) ** 2 + (point.y() - target.y()) ** 2 <= radius ** 2
+
+    def _class_name(self, class_id: int) -> str:
+        for item in self.classes:
+            if item.class_id == class_id:
+                return item.name
+        return f"class_{class_id}"
+
+    def _can_edit_existing_annotation(self) -> bool:
+        if self.current_tool == "segment" and self._current_polygon:
+            return False
+        if self.current_tool == "pose" and self._pose_box is not None:
+            return False
+        return True
+
+    def _class_color(self, class_id: int) -> QColor:
+        for item in self.classes:
+            if item.class_id == class_id:
+                return QColor(item.color)
+        return QColor("#74c0fc")
+
+    def _update_hover_state(self, point: QPointF) -> None:
+        hit = self._hit_test(point)
+        if hit is None:
+            self._hover_ann_index = -1
+            self._hover_mode = None
+            self._hover_handle_index = -1
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            return
+        self._hover_ann_index, self._hover_mode, self._hover_handle_index = hit
+        if self._hover_mode == "move_ann":
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+        else:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def widget_to_image(self, point: QPointF, scale_override: float | None = None) -> QPointF:
+        scale = scale_override if scale_override is not None else self.scale_factor
+        return QPointF((point.x() - self.offset.x()) / scale, (point.y() - self.offset.y()) / scale)
+
+    def image_rect_to_widget(self, rect: QRectF) -> QRectF:
+        return QRectF(
+            rect.left() * self.scale_factor + self.offset.x(),
+            rect.top() * self.scale_factor + self.offset.y(),
+            rect.width() * self.scale_factor,
+            rect.height() * self.scale_factor,
+        )
+
+    def _commit_history(self, message: str) -> None:
+        self._drag_mode = None
+        self._drag_ann_index = -1
+        self._drag_handle_index = -1
+        self._selection_rect = None
+        self._temp_box = None
+        if self._history_index < len(self._history) - 1:
+            self._history = self._history[: self._history_index + 1]
+        self._history.append(copy_annotations(self.annotations))
+        self._history_index = len(self._history) - 1
+        self._emit_selection_changed()
+        self.update()
+        self.annotations_changed.emit(copy_annotations(self.annotations))
+        self.status_message.emit(message)
+
+    def _emit_selection_changed(self) -> None:
+        self.selection_changed.emit(self.selected_class_id())
