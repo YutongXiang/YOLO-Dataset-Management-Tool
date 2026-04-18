@@ -18,7 +18,9 @@ from PyQt6.QtGui import (
     QWheelEvent,
 )
 from PyQt6.QtWidgets import QWidget
+from PyQt6.QtWidgets import QSizePolicy
 
+from .config import ANNOTATION_LINE_WIDTH_DEFAULT, clamp_annotation_line_width
 from .models import Annotation, AnnotationType, ClassDef, Keypoint
 from .yolo_io import copy_annotations
 
@@ -30,7 +32,8 @@ class AnnotationCanvas(QWidget):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.setMinimumSize(640, 480)
+        self.setMinimumSize(240, 180)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
 
@@ -43,6 +46,7 @@ class AnnotationCanvas(QWidget):
         self.current_class_id = 0
         self.current_tool = "select"
         self.pose_keypoint_count = 17
+        self.annotation_line_width = float(ANNOTATION_LINE_WIDTH_DEFAULT)
         self._box_creation_armed = False
 
         self.scale_factor = 1.0
@@ -79,7 +83,11 @@ class AnnotationCanvas(QWidget):
         self.current_class_id = class_id
 
     def set_pose_keypoint_count(self, count: int) -> None:
-        self.pose_keypoint_count = count
+        self.pose_keypoint_count = max(0, int(count))
+
+    def set_annotation_line_width(self, width: float) -> None:
+        self.annotation_line_width = float(clamp_annotation_line_width(width))
+        self.update()
 
     def has_selection(self) -> bool:
         return bool(self._selected_indices)
@@ -123,6 +131,9 @@ class AnnotationCanvas(QWidget):
 
     def arm_box_creation(self) -> bool:
         if self.current_tool not in {"detect", "pose"}:
+            return False
+        if self.current_tool == "pose" and self.pose_keypoint_count <= 0:
+            self.status_message.emit("当前关键点数量为 0，请先设置关键点数量后再创建姿态标注。")
             return False
         if self.current_tool == "pose" and self._pose_box is not None:
             return False
@@ -285,7 +296,7 @@ class AnnotationCanvas(QWidget):
         painter.restore()
 
         if self._selection_rect is not None:
-            pen = QPen(QColor("#ffd43b"), 1, Qt.PenStyle.DashLine)
+            pen = self._build_pen(QColor("#ffd43b"), Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(self.image_rect_to_widget(self._selection_rect))
@@ -293,7 +304,7 @@ class AnnotationCanvas(QWidget):
 
     def _draw_annotation(self, painter: QPainter, ann: Annotation, selected: bool, hovered: bool) -> None:
         color = self._class_color(ann.class_id)
-        pen = QPen(color, max(1.0 / self.scale_factor, 1.0))
+        pen = self._build_pen(color)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         x1, y1, x2, y2 = ann.box
@@ -309,19 +320,19 @@ class AnnotationCanvas(QWidget):
             painter.setBrush(fill)
             painter.drawPolygon(polygon)
             painter.setBrush(Qt.BrushStyle.NoBrush)
+            for point_index, (x, y) in enumerate(ann.polygon):
+                self._draw_point_marker(painter, QPointF(x, y), point_index, color)
 
         if ann.ann_type == AnnotationType.POSE:
-            for keypoint in ann.keypoints:
+            for keypoint_index, keypoint in enumerate(ann.keypoints):
                 if keypoint.visible == 0:
                     continue
-                painter.setBrush(color)
-                painter.drawEllipse(QPointF(keypoint.x, keypoint.y), 4.0 / self.scale_factor, 4.0 / self.scale_factor)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
+                self._draw_point_marker(painter, QPointF(keypoint.x, keypoint.y), keypoint_index, color)
 
         self._draw_class_label(painter, rect, ann.class_id, color)
 
         if selected or hovered:
-            select_pen = QPen(QColor("#ffffff"), max(1.0 / self.scale_factor, 1.0), Qt.PenStyle.DashLine)
+            select_pen = self._build_pen(QColor("#ffffff"), Qt.PenStyle.DashLine)
             painter.setPen(select_pen)
             if selected:
                 painter.drawRect(rect)
@@ -380,7 +391,7 @@ class AnnotationCanvas(QWidget):
         )
 
     def _draw_temporary_items(self, painter: QPainter) -> None:
-        temp_pen = QPen(QColor("#ffd43b"), max(1.0 / self.scale_factor, 1.0))
+        temp_pen = self._build_pen(QColor("#ffd43b"))
         painter.setPen(temp_pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         if self._temp_box is not None:
@@ -388,10 +399,8 @@ class AnnotationCanvas(QWidget):
 
         if self._current_polygon:
             polygon_points = [QPointF(x, y) for x, y in self._current_polygon]
-            for point in polygon_points:
-                painter.setBrush(QColor("#ffd43b"))
-                painter.drawEllipse(point, 3.5 / self.scale_factor, 3.5 / self.scale_factor)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
+            for point_index, point in enumerate(polygon_points):
+                self._draw_point_marker(painter, point, point_index, QColor("#ffd43b"))
             if len(polygon_points) > 1:
                 painter.drawPolyline(QPolygonF(polygon_points))
             cursor_point = QPointF(self._cursor_image_pos.x(), self._cursor_image_pos.y())
@@ -400,19 +409,46 @@ class AnnotationCanvas(QWidget):
 
         if self._pose_box is not None:
             painter.drawRect(self._pose_box)
-            for index, keypoint in enumerate(self._pose_keypoints, start=1):
+            for index, keypoint in enumerate(self._pose_keypoints):
                 if keypoint.visible == 0:
                     continue
-                painter.setBrush(QColor("#ffd43b"))
-                painter.drawEllipse(QPointF(keypoint.x, keypoint.y), 4.0 / self.scale_factor, 4.0 / self.scale_factor)
-                painter.drawText(QPointF(keypoint.x + 5.0 / self.scale_factor, keypoint.y - 5.0 / self.scale_factor), str(index))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
+                self._draw_point_marker(painter, QPointF(keypoint.x, keypoint.y), index, QColor("#ffd43b"))
+
+    def _draw_point_marker(self, painter: QPainter, point: QPointF, index: int, color: QColor) -> None:
+        radius = 4.0 / self.scale_factor
+        painter.save()
+        painter.setPen(self._build_pen(color))
+        painter.setBrush(color)
+        painter.drawEllipse(point, radius, radius)
+
+        font = QFont(painter.font())
+        font.setPointSizeF(max(7.0 / self.scale_factor, 3.5))
+        painter.setFont(font)
+        text = str(index)
+        metrics = painter.fontMetrics()
+        padding_x = 6.0 / self.scale_factor
+        padding_y = 3.0 / self.scale_factor
+        label_width = metrics.horizontalAdvance(text) + padding_x
+        label_height = metrics.height() + padding_y
+        label_rect = QRectF(
+            point.x() + 6.0 / self.scale_factor,
+            point.y() - label_height - 4.0 / self.scale_factor,
+            label_width,
+            label_height,
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(10, 14, 20, 205))
+        painter.drawRoundedRect(label_rect, 3.0 / self.scale_factor, 3.0 / self.scale_factor)
+        painter.setPen(QColor("#ffffff"))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, text)
+        painter.restore()
 
     def _draw_creation_hint(self, painter: QPainter) -> None:
         if not self._box_creation_armed or self._temp_box is not None:
             return
         hint_color = QColor("#ffd43b")
-        painter.setPen(QPen(hint_color, 2, Qt.PenStyle.DashLine))
+        painter.setPen(self._build_pen(hint_color, Qt.PenStyle.DashLine, max(1.0, self.annotation_line_width)))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(self.rect().adjusted(6, 6, -6, -6), 10, 10)
 
@@ -436,6 +472,18 @@ class AnnotationCanvas(QWidget):
         painter.setPen(hint_color)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawText(hint_rect, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _build_pen(
+        self,
+        color: QColor,
+        style: Qt.PenStyle = Qt.PenStyle.SolidLine,
+        width: float | None = None,
+    ) -> QPen:
+        pen = QPen(color)
+        pen.setStyle(style)
+        pen.setWidthF(self.annotation_line_width if width is None else float(width))
+        pen.setCosmetic(False)
+        return pen
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         delta = 1.15 if event.angleDelta().y() > 0 else 0.87
@@ -567,6 +615,12 @@ class AnnotationCanvas(QWidget):
 
         if self._drag_mode == "create_pose_box" and self._temp_box is not None:
             if self._temp_box.width() > 4 and self._temp_box.height() > 4:
+                if self.pose_keypoint_count <= 0:
+                    self._box_creation_armed = False
+                    self.setCursor(Qt.CursorShape.ArrowCursor)
+                    self.cancel_temporary_state()
+                    self.status_message.emit("当前关键点数量为 0，请先设置关键点数量后再创建姿态标注。")
+                    return
                 self._pose_box = QRectF(self._temp_box)
                 self._temp_box = None
                 self._drag_mode = None
@@ -655,6 +709,9 @@ class AnnotationCanvas(QWidget):
 
     def _check_pose_complete(self) -> None:
         if self._pose_box is None:
+            return
+        if self.pose_keypoint_count <= 0:
+            self.status_message.emit("当前关键点数量为 0，请先设置关键点数量。")
             return
         if len(self._pose_keypoints) < self.pose_keypoint_count:
             self.status_message.emit(f"姿态关键点进度：{len(self._pose_keypoints)}/{self.pose_keypoint_count}")
@@ -764,7 +821,11 @@ class AnnotationCanvas(QWidget):
 
     def _annotation_contains(self, ann: Annotation, point: QPointF) -> bool:
         if ann.ann_type in (AnnotationType.DETECT, AnnotationType.POSE):
-            return self._ann_rect(ann).contains(point)
+            rect = self._ann_rect(ann)
+            inner_margin = max(3.0 / self.scale_factor, 1.5)
+            if rect.width() > inner_margin * 2 and rect.height() > inner_margin * 2:
+                rect = rect.adjusted(inner_margin, inner_margin, -inner_margin, -inner_margin)
+            return rect.contains(point)
         if ann.polygon:
             path = QPainterPath()
             polygon = QPolygonF([QPointF(x, y) for x, y in ann.polygon])
@@ -773,7 +834,7 @@ class AnnotationCanvas(QWidget):
         return False
 
     def _point_near(self, point: QPointF, target: QPointF) -> bool:
-        radius = max(9.0 / self.scale_factor, 6.0)
+        radius = max(6.0 / self.scale_factor, 3.5)
         return (point.x() - target.x()) ** 2 + (point.y() - target.y()) ** 2 <= radius ** 2
 
     def _class_name(self, class_id: int) -> str:
@@ -783,6 +844,8 @@ class AnnotationCanvas(QWidget):
         return f"class_{class_id}"
 
     def _can_edit_existing_annotation(self) -> bool:
+        if self._box_creation_armed and self.current_tool in {"detect", "pose"}:
+            return False
         if self.current_tool == "segment" and self._current_polygon:
             return False
         if self.current_tool == "pose" and self._pose_box is not None:

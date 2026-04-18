@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .models import AnnotationType, ClassDef, ValidationIssue
-from .yolo_io import IMAGE_EXTENSIONS, infer_annotation_type
+from .yolo_io import IMAGE_EXTENSIONS, infer_annotation_type, safe_exists
 
 
 def _append_issue(
@@ -27,6 +27,24 @@ def _append_issue(
     )
 
 
+def _collect_files(path: Path, suffixes: set[str], description: str) -> dict[str, Path]:
+    if not safe_exists(path):
+        return {}
+    try:
+        items = sorted(path.iterdir())
+    except OSError as exc:
+        raise OSError(f"无法读取{description}：{path}\n{exc}") from exc
+
+    result: dict[str, Path] = {}
+    for item in items:
+        try:
+            if item.is_file() and item.suffix.lower() in suffixes:
+                result[item.stem] = item
+        except OSError:
+            continue
+    return result
+
+
 def validate_dataset(
     images_dir: Path,
     labels_dir: Path,
@@ -35,16 +53,8 @@ def validate_dataset(
 ) -> list[ValidationIssue]:
     result: list[ValidationIssue] = []
     class_ids = {item.class_id for item in classes}
-    image_files = {
-        item.stem: item
-        for item in images_dir.iterdir()
-        if item.is_file() and item.suffix.lower() in IMAGE_EXTENSIONS
-    } if images_dir.exists() else {}
-    label_files = {
-        item.stem: item
-        for item in labels_dir.iterdir()
-        if item.is_file() and item.suffix.lower() == ".txt"
-    } if labels_dir.exists() else {}
+    image_files = _collect_files(images_dir, IMAGE_EXTENSIONS, "图片目录")
+    label_files = _collect_files(labels_dir, {".txt"}, "标签目录")
 
     for stem, image_path in image_files.items():
         if stem not in label_files:
@@ -56,7 +66,12 @@ def validate_dataset(
     for stem, label_path in label_files.items():
         if stem not in image_files:
             continue
-        for index, raw_line in enumerate(label_path.read_text(encoding="utf-8").splitlines(), start=1):
+        try:
+            lines = label_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            _append_issue(result, "error", "label_read_error", f"标签文件无法读取: {exc}", label_path, image_files[stem])
+            continue
+        for index, raw_line in enumerate(lines, start=1):
             line = raw_line.strip()
             if not line:
                 continue
@@ -94,7 +109,15 @@ def validate_dataset(
                     _append_issue(result, "error", "pose_bbox", "姿态框坐标越界或宽高非法", label_path, image_files[stem], index)
                 point_count = (len(numbers) - 4) // 3
                 if point_count != pose_keypoints:
-                    _append_issue(result, "error", "pose_kpt_count", f"关键点数量错误，应为 {pose_keypoints} 实际为 {point_count}", label_path, image_files[stem], index)
+                    _append_issue(
+                        result,
+                        "error",
+                        "pose_kpt_count",
+                        f"关键点数量错误，应为 {pose_keypoints} 实际为 {point_count}",
+                        label_path,
+                        image_files[stem],
+                        index,
+                    )
                 for offset in range(4, len(numbers), 3):
                     px, py, pv = numbers[offset : offset + 3]
                     if not (0.0 <= px <= 1.0 and 0.0 <= py <= 1.0):

@@ -15,6 +15,14 @@ DEFAULT_CLASSES = [
     ClassDef(2, "object", "#51cf66"),
 ]
 
+ANNOTATION_LINE_WIDTH_MIN = 0.2
+ANNOTATION_LINE_WIDTH_MAX = 2.0
+ANNOTATION_LINE_WIDTH_DEFAULT = 1.0
+
+
+def clamp_annotation_line_width(value: float | int) -> float:
+    return max(ANNOTATION_LINE_WIDTH_MIN, min(float(value), ANNOTATION_LINE_WIDTH_MAX))
+
 
 class ConfigManager:
     def __init__(self) -> None:
@@ -37,10 +45,13 @@ class ConfigManager:
         return {
             "classes": [asdict(item) for item in DEFAULT_CLASSES],
             "pose_keypoints": 17,
+            "annotation_line_width": ANNOTATION_LINE_WIDTH_DEFAULT,
             "recent_images_dir": "",
             "recent_labels_dir": "",
             "recent_export_dir": "",
             "window_geometry": "",
+            "main_splitter_state": "",
+            "root_splitter_state": "",
         }
 
     def save(self) -> None:

@@ -42,6 +42,7 @@ class ImageRecord:
     ann_type: AnnotationType | None = None
     annotations: list[Annotation] = field(default_factory=list)
     issues: list[str] = field(default_factory=list)
+    annotated: bool = False
 
 
 @dataclass
