@@ -1,11 +1,31 @@
 from __future__ import annotations
 
-from dataclasses import replace
+import os
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Callable
+
+import cv2
+import numpy as np
+from PyQt6.QtGui import QImageReader
 
 from .models import Annotation, AnnotationType, ClassDef, ImageRecord, Keypoint
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp"}
+DATASET_LAYOUT_SPLIT = "split"
+DATASET_LAYOUT_FLAT = "flat"
+ROOT_IMAGE_SET_NAME = "__root__"
+MAX_SAFE_IMAGE_PIXELS = 60_000_000
+ProgressCallback = Callable[[str, int, int], None]
+
+
+@dataclass(frozen=True)
+class DatasetResolution:
+    dataset_root: Path
+    images_root: Path
+    labels_root: Path
+    active_set_name: str
+    layout_mode: str
 
 
 def supported_image(path: Path) -> bool:
@@ -31,6 +51,29 @@ def safe_is_dir(path: Path) -> bool:
         return False
 
 
+def safe_is_symlink(path: Path) -> bool:
+    try:
+        return path.is_symlink()
+    except OSError:
+        return False
+
+
+def safe_is_reparse_dir(path: Path) -> bool:
+    if not safe_is_dir(path):
+        return False
+    if safe_is_symlink(path):
+        return True
+    try:
+        attributes = getattr(path.stat(follow_symlinks=False), "st_file_attributes", 0)
+    except OSError:
+        return False
+    return bool(attributes & 0x400)
+
+
+def safe_is_dataset_child_dir(path: Path) -> bool:
+    return safe_is_dir(path) and not safe_is_reparse_dir(path)
+
+
 def ensure_directory(path: Path, description: str, allow_missing: bool = False) -> Path:
     normalized = normalize_user_path(path)
     try:
@@ -50,18 +93,47 @@ def ensure_directory(path: Path, description: str, allow_missing: bool = False) 
     return normalized
 
 
+def _is_reparse_dir(entry: os.DirEntry) -> bool:
+    try:
+        import stat
+        st = entry.stat(follow_symlinks=False)
+        return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except (OSError, AttributeError):
+        return False
+
+
 def _iter_directory(path: Path, description: str) -> list[Path]:
     try:
-        return sorted(path.iterdir())
+        entries: list[Path] = []
+        with os.scandir(path) as iterator:
+            for entry in iterator:
+                try:
+                    entry_path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.is_symlink() or _is_reparse_dir(entry):
+                            continue
+                    entries.append(entry_path)
+                except OSError:
+                    continue
+        entries.sort(key=lambda p: p.name)
+        return entries
     except OSError as exc:
         raise OSError(f"无法读取{description}：{path}\n{exc}") from exc
 
 
-def _has_nonempty_file(path: Path) -> bool:
+def _has_label_file(path: Path) -> bool:
+    """Return True if the label file exists (regardless of content size).
+
+    An empty label file still counts as 'annotated' because it means the user
+    has intentionally generated a blank label for this image.
+    """
     try:
-        return path.exists() and path.stat().st_size > 0
+        return path.exists()
     except OSError:
         return False
+
+# Backward compatibility alias
+_has_nonempty_file = _has_label_file
 
 
 def clamp(value: float, minimum: float, maximum: float) -> float:
@@ -81,18 +153,99 @@ def infer_annotation_type(tokens: list[str]) -> AnnotationType | None:
     return None
 
 
-def load_dataset_records(images_dir: Path, labels_dir: Path) -> list[ImageRecord]:
+def _emit_progress(progress: ProgressCallback | None, message: str, current: int, total: int) -> None:
+    if progress is None:
+        return
+    progress(message, current, total)
+
+
+def format_exception_message(exc: BaseException) -> str:
+    detail = str(exc).strip()
+    if detail:
+        return f"{type(exc).__name__}: {detail}"
+    return f"{type(exc).__name__}: 未提供更多错误信息。"
+
+
+def read_text_file(path: Path, description: str) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError, MemoryError) as exc:
+        raise OSError(f"{description}无法读取：{path}\n{format_exception_message(exc)}") from exc
+
+
+def read_text_lines(path: Path, description: str) -> list[str]:
+    return read_text_file(path, description).splitlines()
+
+
+def _check_image_pixel_budget(image_path: Path, width: int, height: int) -> None:
+    if width <= 0 or height <= 0:
+        raise ValueError(f"图片尺寸无效：{image_path} ({width}x{height})")
+    pixels = width * height
+    if pixels > MAX_SAFE_IMAGE_PIXELS:
+        raise MemoryError(
+            f"图片分辨率过大，已阻止加载以避免内存溢出：{image_path}\n"
+            f"当前尺寸：{width}x{height}，像素数：{pixels:,}，上限：{MAX_SAFE_IMAGE_PIXELS:,}"
+        )
+
+
+def _inspect_image_size(image_path: Path) -> tuple[int, int] | None:
+    reader = QImageReader(str(image_path))
+    size = reader.size()
+    if not size.isValid():
+        return None
+    return size.width(), size.height()
+
+
+def load_rgb_image(image_path: Path) -> tuple[np.ndarray, tuple[int, int]]:
+    if not safe_exists(image_path):
+        raise FileNotFoundError(f"图片不存在：{image_path}")
+
+    inspected_size = _inspect_image_size(image_path)
+    if inspected_size is not None:
+        _check_image_pixel_budget(image_path, inspected_size[0], inspected_size[1])
+
+    try:
+        raw = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    except (cv2.error, OSError, MemoryError) as exc:
+        raise RuntimeError(f"图片解码失败：{image_path}\n{format_exception_message(exc)}") from exc
+    if raw is None or raw.size == 0:
+        raise ValueError(f"无法读取图片内容：{image_path}")
+
+    height, width = raw.shape[:2]
+    _check_image_pixel_budget(image_path, width, height)
+
+    try:
+        rgb = cv2.cvtColor(raw, cv2.COLOR_BGR2RGB)
+    except (cv2.error, MemoryError) as exc:
+        raise RuntimeError(f"图片颜色转换失败：{image_path}\n{format_exception_message(exc)}") from exc
+    return rgb, (width, height)
+
+
+def load_dataset_records(
+    images_dir: Path,
+    labels_dir: Path,
+    progress: ProgressCallback | None = None,
+    progress_message: str | None = None,
+) -> list[ImageRecord]:
     records: list[ImageRecord] = []
     if not safe_exists(images_dir):
         return records
-    for image_path in _iter_directory(images_dir, "图片目录"):
+    image_paths = _iter_directory(images_dir, "图片目录")
+    total = len(image_paths)
+    message = progress_message or f"正在扫描图片：{images_dir.name}"
+    if total == 0:
+        _emit_progress(progress, message, 0, 0)
+        return records
+    for index, image_path in enumerate(image_paths, start=1):
         try:
             is_file = image_path.is_file()
         except OSError:
+            _emit_progress(progress, message, index, total)
             continue
         if is_file and supported_image(image_path):
             label_path = labels_dir / f"{image_path.stem}.txt"
             records.append(ImageRecord(image_path=image_path, label_path=label_path, annotated=_has_nonempty_file(label_path)))
+        _emit_progress(progress, message, index, total)
     return records
 
 
@@ -130,20 +283,121 @@ def discover_image_sets(images_root: Path, labels_root: Path) -> list[tuple[str,
     return image_sets
 
 
+def _has_supported_images(path: Path) -> bool:
+    for child in _iter_directory(path, "图片目录"):
+        try:
+            if child.is_file() and supported_image(child):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _subdirectories(path: Path, description: str) -> list[Path]:
+    return [child for child in _iter_directory(path, description) if safe_is_dataset_child_dir(child)]
+
+
+def detect_dataset_layout(images_root: Path, labels_root: Path) -> str:
+    images_root = ensure_directory(images_root, "图片根目录")
+    labels_root = ensure_directory(labels_root, "标签根目录")
+    if images_root.name.lower() != "images":
+        raise FileNotFoundError(f"图片根目录不存在或目录名不是 images：{images_root}")
+    if labels_root.name.lower() != "labels":
+        raise FileNotFoundError(f"标签根目录不存在或目录名不是 labels：{labels_root}")
+
+    image_dirs = _subdirectories(images_root, "图片根目录")
+    label_dirs = _subdirectories(labels_root, "标签根目录")
+    has_root_images = _has_supported_images(images_root)
+
+    if has_root_images and image_dirs:
+        raise ValueError(f"图片根目录结构混合，不能同时包含图片文件与图片集子目录：{images_root}")
+    if label_dirs and not image_dirs and not has_root_images:
+        raise ValueError(f"图片根目录与标签根目录结构不匹配：{images_root}")
+
+    if image_dirs:
+        for images_dir in image_dirs:
+            labels_dir = labels_root / images_dir.name
+            if not safe_is_dir(labels_dir):
+                raise FileNotFoundError(f"图片集 {images_dir.name} 缺少对应标签集目录：{labels_dir}")
+        return DATASET_LAYOUT_SPLIT
+    return DATASET_LAYOUT_FLAT
+
+
+def resolve_dataset_roots_from_path(selected_path: Path) -> DatasetResolution:
+    selected_path = ensure_directory(selected_path, "数据集路径")
+
+    if safe_is_dir(selected_path / "images") and safe_is_dir(selected_path / "labels"):
+        dataset_root = selected_path
+        images_root = dataset_root / "images"
+        labels_root = dataset_root / "labels"
+        layout_mode = detect_dataset_layout(images_root, labels_root)
+        active_set_name = ROOT_IMAGE_SET_NAME if layout_mode == DATASET_LAYOUT_FLAT else discover_image_sets(images_root, labels_root)[0][0]
+        return DatasetResolution(dataset_root, images_root, labels_root, active_set_name, layout_mode)
+
+    if selected_path.name.lower() == "images":
+        dataset_root = selected_path.parent
+        images_root = selected_path
+        labels_root = dataset_root / "labels"
+        layout_mode = detect_dataset_layout(images_root, labels_root)
+        active_set_name = ROOT_IMAGE_SET_NAME if layout_mode == DATASET_LAYOUT_FLAT else discover_image_sets(images_root, labels_root)[0][0]
+        return DatasetResolution(dataset_root, images_root, labels_root, active_set_name, layout_mode)
+
+    images_root = selected_path.parent
+    if images_root.name.lower() != "images":
+        raise ValueError("所选目录必须是 dataset 根目录、dataset/images 或 dataset/images/<split>，且要符合分集或平铺结构。")
+    dataset_root = images_root.parent
+    labels_root = dataset_root / "labels"
+    layout_mode = detect_dataset_layout(images_root, labels_root)
+    if layout_mode != DATASET_LAYOUT_SPLIT:
+        raise ValueError(f"所选目录不是 dataset/images/<split> 形式的图片集：{selected_path}")
+    labels_dir = labels_root / selected_path.name
+    ensure_directory(labels_dir, "对应标签集目录")
+    return DatasetResolution(dataset_root, images_root, labels_root, selected_path.name, DATASET_LAYOUT_SPLIT)
+
+
+def discover_image_sets(images_root: Path, labels_root: Path) -> list[tuple[str, Path, Path]]:
+    layout_mode = detect_dataset_layout(images_root, labels_root)
+    image_sets: list[tuple[str, Path, Path]] = []
+    if layout_mode == DATASET_LAYOUT_FLAT:
+        image_sets.append((ROOT_IMAGE_SET_NAME, images_root, labels_root))
+    else:
+        for images_dir in _iter_directory(images_root, "图片根目录"):
+            if not safe_is_dir(images_dir):
+                continue
+            labels_dir = labels_root / images_dir.name
+            if not safe_is_dir(labels_dir):
+                raise FileNotFoundError(f"图片集 {images_dir.name} 缺少对应标签集目录：{labels_dir}")
+            image_sets.append((images_dir.name, images_dir, labels_dir))
+    if not image_sets:
+        raise FileNotFoundError(f"未在 {images_root} 下找到任何可加载的图片集")
+    return image_sets
+
+
 def ensure_label_path(images_dir: Path, labels_dir: Path, image_path: Path) -> Path:
     return labels_dir / (image_path.stem + ".txt")
 
 
-def detect_dataset_annotation_type(labels_dir: Path) -> tuple[AnnotationType | None, bool]:
+def detect_dataset_annotation_type(
+    labels_dir: Path,
+    progress: ProgressCallback | None = None,
+    progress_message: str | None = None,
+) -> tuple[AnnotationType | None, bool]:
     found_types: set[AnnotationType] = set()
     first_found: AnnotationType | None = None
     if not safe_exists(labels_dir):
         return None, False
-    for label_path in _iter_directory(labels_dir, "标签目录"):
+    label_paths = _iter_directory(labels_dir, "标签目录")
+    total = len(label_paths)
+    message = progress_message or f"正在检测标注类型：{labels_dir.name}"
+    if total == 0:
+        _emit_progress(progress, message, 0, 0)
+        return None, False
+    for index, label_path in enumerate(label_paths, start=1):
         try:
             if not label_path.is_file() or label_path.suffix.lower() != ".txt":
+                _emit_progress(progress, message, index, total)
                 continue
-            for raw_line in label_path.read_text(encoding="utf-8").splitlines():
+            for raw_line in read_text_lines(label_path, "标签文件"):
                 line = raw_line.strip()
                 if not line:
                     continue
@@ -153,20 +407,33 @@ def detect_dataset_annotation_type(labels_dir: Path) -> tuple[AnnotationType | N
                     if first_found is None:
                         first_found = ann_type
                 break
-        except OSError:
+        except (OSError, UnicodeError, MemoryError):
+            _emit_progress(progress, message, index, total)
             continue
+        _emit_progress(progress, message, index, total)
     return first_found, len(found_types) > 1
 
 
-def collect_label_class_ids(labels_dir: Path) -> list[int]:
+def collect_label_class_ids(
+    labels_dir: Path,
+    progress: ProgressCallback | None = None,
+    progress_message: str | None = None,
+) -> list[int]:
     class_ids: set[int] = set()
     if not safe_exists(labels_dir):
         return []
-    for label_path in _iter_directory(labels_dir, "标签目录"):
+    label_paths = _iter_directory(labels_dir, "标签目录")
+    total = len(label_paths)
+    message = progress_message or f"正在统计类别 ID：{labels_dir.name}"
+    if total == 0:
+        _emit_progress(progress, message, 0, 0)
+        return []
+    for index, label_path in enumerate(label_paths, start=1):
         try:
             if not label_path.is_file() or label_path.suffix.lower() != ".txt":
+                _emit_progress(progress, message, index, total)
                 continue
-            for raw_line in label_path.read_text(encoding="utf-8").splitlines():
+            for raw_line in read_text_lines(label_path, "标签文件"):
                 line = raw_line.strip()
                 if not line:
                     continue
@@ -175,26 +442,45 @@ def collect_label_class_ids(labels_dir: Path) -> list[int]:
                     class_ids.add(int(float(parts[0])))
                 except (IndexError, ValueError):
                     continue
-        except OSError:
+        except (OSError, UnicodeError, MemoryError):
+            _emit_progress(progress, message, index, total)
             continue
+        _emit_progress(progress, message, index, total)
     return sorted(class_ids)
 
 
-def inspect_dataset_keypoint_count(label_dirs: list[Path]) -> tuple[int, bool, str]:
+def inspect_dataset_keypoint_count(
+    label_dirs: list[Path],
+    progress: ProgressCallback | None = None,
+    progress_message: str | None = None,
+) -> tuple[int, bool, str]:
     expected_type: AnnotationType | None = None
     expected_pose_keypoints = 0
     found_nonempty = False
+    total_dirs = len(label_dirs)
 
-    for labels_dir in label_dirs:
+    if total_dirs == 0:
+        _emit_progress(progress, progress_message or "正在检查关键点数量", 0, 0)
+        return 0, True, "当前数据集没有合法非空标签，请先设置关键点数量。"
+
+    for dir_index, labels_dir in enumerate(label_dirs, start=1):
+        dir_message = progress_message or f"正在检查关键点数量：{labels_dir.name}"
         if not safe_exists(labels_dir):
+            _emit_progress(progress, dir_message, dir_index, total_dirs)
             continue
-        for label_path in _iter_directory(labels_dir, "标签目录"):
+        label_paths = _iter_directory(labels_dir, "标签目录")
+        label_total = len(label_paths)
+        if label_total == 0:
+            _emit_progress(progress, dir_message, dir_index, total_dirs)
+            continue
+        for label_index, label_path in enumerate(label_paths, start=1):
             try:
                 if not label_path.is_file() or label_path.suffix.lower() != ".txt":
+                    _emit_progress(progress, dir_message, label_index, label_total)
                     continue
-                lines = label_path.read_text(encoding="utf-8").splitlines()
-            except OSError as exc:
-                return 0, True, f"标签文件无法读取：{label_path}\n{exc}"
+                lines = read_text_lines(label_path, "标签文件")
+            except (OSError, UnicodeError, MemoryError) as exc:
+                return 0, True, f"标签文件无法读取：{label_path}\n{format_exception_message(exc)}"
 
             for index, raw_line in enumerate(lines, start=1):
                 line = raw_line.strip()
@@ -219,6 +505,8 @@ def inspect_dataset_keypoint_count(label_dirs: list[Path]) -> tuple[int, bool, s
                     return 0, True, "检测到非空标签数据格式不一致，请手动设置关键点数量。"
                 if ann_type == AnnotationType.POSE and pose_keypoints != expected_pose_keypoints:
                     return 0, True, "检测到姿态标签中的关键点数量不一致，请手动设置关键点数量。"
+            _emit_progress(progress, dir_message, label_index, label_total)
+        _emit_progress(progress, dir_message, label_total, label_total)
 
     if not found_nonempty:
         return 0, True, "当前数据集没有合法非空标签，请先设置关键点数量。"
@@ -239,9 +527,9 @@ def parse_yolo_label_file(
     width, height = image_size
     class_ids = {item.class_id for item in classes}
     try:
-        lines = label_path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        issues.append(f"标签文件无法读取: {exc}")
+        lines = read_text_lines(label_path, "标签文件")
+    except (OSError, UnicodeError, MemoryError) as exc:
+        issues.append(f"标签文件无法读取：{format_exception_message(exc)}")
         return ann_type, annotations, issues
 
     for index, raw_line in enumerate(lines, start=1):

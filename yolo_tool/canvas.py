@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import cv2
+import numpy as np
 from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
@@ -22,13 +23,14 @@ from PyQt6.QtWidgets import QSizePolicy
 
 from .config import ANNOTATION_LINE_WIDTH_DEFAULT, clamp_annotation_line_width
 from .models import Annotation, AnnotationType, ClassDef, Keypoint
-from .yolo_io import copy_annotations
+from .yolo_io import copy_annotations, format_exception_message, load_rgb_image
 
 
 class AnnotationCanvas(QWidget):
     annotations_changed = pyqtSignal(list)
     status_message = pyqtSignal(str)
     selection_changed = pyqtSignal(int)
+    error_message = pyqtSignal(str, str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -41,6 +43,8 @@ class AnnotationCanvas(QWidget):
         self.image_size = (0, 0)
         self._rgb_image = None
         self._pixmap = QPixmap()
+        self._display_saturation = 100
+        self._display_contrast = 100
         self.annotations: list[Annotation] = []
         self.classes: list[ClassDef] = []
         self.current_class_id = 0
@@ -72,6 +76,8 @@ class AnnotationCanvas(QWidget):
         self._history: list[list[Annotation]] = []
         self._history_index = -1
         self._drag_dirty = False
+        self._compare_original_only = False
+        self._click_relabel_class_id: int | None = None
 
     def set_classes(self, classes: list[ClassDef]) -> None:
         self.classes = classes
@@ -87,6 +93,28 @@ class AnnotationCanvas(QWidget):
 
     def set_annotation_line_width(self, width: float) -> None:
         self.annotation_line_width = float(clamp_annotation_line_width(width))
+        self.update()
+
+    def set_click_relabel_class_id(self, class_id: int | None) -> None:
+        self._click_relabel_class_id = None if class_id is None else int(class_id)
+        self.update()
+
+    def set_visual_enhancement(self, saturation: int, contrast: int) -> None:
+        previous_saturation = self._display_saturation
+        previous_contrast = self._display_contrast
+        self._display_saturation = max(0, min(200, int(saturation)))
+        self._display_contrast = max(0, min(200, int(contrast)))
+        try:
+            self._refresh_display_pixmap()
+        except (cv2.error, OSError, RuntimeError, MemoryError, ValueError) as exc:
+            self._display_saturation = previous_saturation
+            self._display_contrast = previous_contrast
+            try:
+                self._refresh_display_pixmap()
+            except Exception:
+                self._pixmap = QPixmap()
+            self.error_message.emit("显示失败", f"无法应用视觉增强设置。\n{format_exception_message(exc)}")
+            return
         self.update()
 
     def has_selection(self) -> bool:
@@ -114,6 +142,15 @@ class AnnotationCanvas(QWidget):
             self._emit_selection_changed()
             self.update()
         return changed
+
+    def nudge_selected_annotations(self, dx: int, dy: int) -> bool:
+        if not self._selected_indices or not self._can_edit_existing_annotation():
+            return False
+        if dx == 0 and dy == 0:
+            return False
+        self._move_annotations(sorted(self._selected_indices), float(dx), float(dy))
+        self._commit_history("已微调选中标注。")
+        return True
 
     def set_tool(self, tool: str) -> None:
         self.current_tool = tool
@@ -147,22 +184,25 @@ class AnnotationCanvas(QWidget):
         return True
 
     def load_image(self, image_path: Path, annotations: list[Annotation]) -> None:
+        rgb, _image_size = load_rgb_image(image_path)
+        self.load_image_data(image_path, rgb, annotations)
+
+    def load_image_data(self, image_path: Path, rgb_image: np.ndarray, annotations: list[Annotation]) -> None:
         self.image_path = image_path
-        if not image_path or not image_path.exists():
+        if rgb_image is None or getattr(rgb_image, "size", 0) == 0:
             self.clear_view()
-            return
-        raw = cv2.imread(str(image_path))
-        if raw is None:
-            self.clear_view()
-            return
-        rgb = cv2.cvtColor(raw, cv2.COLOR_BGR2RGB)
-        self._rgb_image = rgb
-        height, width, _ = rgb.shape
+            raise ValueError(f"图片内容为空：{image_path}")
+        self._rgb_image = np.ascontiguousarray(rgb_image)
+        height, width, _ = self._rgb_image.shape
         self.image_size = (width, height)
-        image = QImage(rgb.data, width, height, rgb.strides[0], QImage.Format.Format_RGB888)
-        self._pixmap = QPixmap.fromImage(image.copy())
+        try:
+            self._refresh_display_pixmap()
+        except (cv2.error, OSError, RuntimeError, MemoryError, ValueError) as exc:
+            self.clear_view()
+            raise RuntimeError(f"图片显示构建失败：{image_path}\n{format_exception_message(exc)}") from exc
         self.annotations = copy_annotations(annotations)
         self._selected_indices.clear()
+        self._compare_original_only = False
         self.cancel_temporary_state()
         self._history = [copy_annotations(self.annotations)]
         self._history_index = 0
@@ -178,6 +218,7 @@ class AnnotationCanvas(QWidget):
         self._pixmap = QPixmap()
         self.annotations = []
         self._selected_indices.clear()
+        self._compare_original_only = False
         self.cancel_temporary_state()
         self._history = [[]]
         self._history_index = 0
@@ -288,19 +329,21 @@ class AnnotationCanvas(QWidget):
         painter.scale(self.scale_factor, self.scale_factor)
         painter.drawPixmap(0, 0, self._pixmap)
 
-        for index, ann in enumerate(self.annotations):
-            selected = index in self._selected_indices
-            hovered = index == self._hover_ann_index
-            self._draw_annotation(painter, ann, selected, hovered)
-        self._draw_temporary_items(painter)
+        if not self._compare_original_only:
+            for index, ann in enumerate(self.annotations):
+                selected = index in self._selected_indices
+                hovered = index == self._hover_ann_index
+                self._draw_annotation(painter, ann, selected, hovered)
+            self._draw_temporary_items(painter)
         painter.restore()
 
-        if self._selection_rect is not None:
+        if not self._compare_original_only and self._selection_rect is not None:
             pen = self._build_pen(QColor("#ffd43b"), Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(self.image_rect_to_widget(self._selection_rect))
-        self._draw_creation_hint(painter)
+        if not self._compare_original_only:
+            self._draw_creation_hint(painter)
 
     def _draw_annotation(self, painter: QPainter, ann: Annotation, selected: bool, hovered: bool) -> None:
         color = self._class_color(ann.class_id)
@@ -353,7 +396,9 @@ class AnnotationCanvas(QWidget):
         font = QFont(painter.font())
         font.setPointSizeF(max(6.0 / self.scale_factor, 3.0))
         painter.setFont(font)
-        label_text = f"{class_id}: {class_name}"
+        box_w = max(0, round(rect.width()))
+        box_h = max(0, round(rect.height()))
+        label_text = f"{class_id}: {class_name} | {box_w}\u00d7{box_h}"
         metrics = painter.fontMetrics()
         text_width = metrics.horizontalAdvance(label_text)
         text_height = metrics.height()
@@ -445,6 +490,33 @@ class AnnotationCanvas(QWidget):
         painter.restore()
 
     def _draw_creation_hint(self, painter: QPainter) -> None:
+        if self._click_relabel_class_id is not None:
+            hint_color = QColor("#ff922b")
+            painter.setPen(self._build_pen(hint_color, Qt.PenStyle.DashLine, max(1.0, self.annotation_line_width)))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(self.rect().adjusted(6, 6, -6, -6), 10, 10)
+
+            class_name = self._class_name(self._click_relabel_class_id)
+            text = f"点击改类：左键单击标注框应用 {self._click_relabel_class_id}: {class_name}"
+
+            font = QFont(painter.font())
+            font.setPointSize(max(font.pointSize(), 11))
+            painter.setFont(font)
+            metrics = painter.fontMetrics()
+            hint_rect = QRectF(
+                (self.width() - metrics.horizontalAdvance(text) - 28) / 2.0,
+                16.0,
+                metrics.horizontalAdvance(text) + 28,
+                metrics.height() + 12,
+            )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(63, 32, 11, 235))
+            painter.drawRoundedRect(hint_rect, 10, 10)
+            painter.setPen(hint_color)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawText(hint_rect, Qt.AlignmentFlag.AlignCenter, text)
+            return
+
         if not self._box_creation_armed or self._temp_box is not None:
             return
         hint_color = QColor("#ffd43b")
@@ -485,6 +557,49 @@ class AnnotationCanvas(QWidget):
         pen.setCosmetic(False)
         return pen
 
+    def _refresh_display_pixmap(self) -> None:
+        if self._rgb_image is None:
+            self._pixmap = QPixmap()
+            return
+        display_image = self._build_display_image()
+        if display_image.size == 0:
+            raise ValueError("显示图像为空。")
+        height, width, _ = display_image.shape
+        image = QImage(
+            display_image.data,
+            width,
+            height,
+            display_image.strides[0],
+            QImage.Format.Format_RGB888,
+        )
+        if image.isNull():
+            raise RuntimeError("QImage 创建失败。")
+        pixmap = QPixmap.fromImage(image.copy())
+        if pixmap.isNull():
+            raise RuntimeError("QPixmap 创建失败。")
+        self._pixmap = pixmap
+
+    def _build_display_image(self) -> np.ndarray:
+        if self._rgb_image is None:
+            return np.zeros((0, 0, 3), dtype=np.uint8)
+
+        saturation_factor = self._display_saturation / 100.0
+        contrast_factor = self._display_contrast / 100.0
+
+        try:
+            display = self._rgb_image.astype(np.float32)
+            if abs(saturation_factor - 1.0) > 1e-6:
+                hsv = cv2.cvtColor(display / 255.0, cv2.COLOR_RGB2HSV)
+                hsv[..., 1] = np.clip(hsv[..., 1] * saturation_factor, 0.0, 1.0)
+                display = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB) * 255.0
+
+            if abs(contrast_factor - 1.0) > 1e-6:
+                display = (display - 127.5) * contrast_factor + 127.5
+
+            return np.clip(display, 0.0, 255.0).astype(np.uint8)
+        except (cv2.error, MemoryError, ValueError) as exc:
+            raise RuntimeError(f"构建显示图像失败：{format_exception_message(exc)}") from exc
+
     def wheelEvent(self, event: QWheelEvent) -> None:
         delta = 1.15 if event.angleDelta().y() > 0 else 0.87
         self.zoom(delta, event.position())
@@ -500,6 +615,24 @@ class AnnotationCanvas(QWidget):
             self._drag_mode = "pan"
             self._last_pan_pos = event.position()
             return
+
+        if event.button() == Qt.MouseButton.LeftButton and self._click_relabel_class_id is not None:
+            hit = self._hit_test(image_pos)
+            if hit is not None:
+                ann_index, _, _ = hit
+                self._selected_indices = {ann_index}
+                if 0 <= ann_index < len(self.annotations):
+                    annotation = self.annotations[ann_index]
+                    if annotation.class_id != self._click_relabel_class_id:
+                        annotation.class_id = self._click_relabel_class_id
+                        self._commit_history(
+                            f"已通过点击将标注类别更新为 {self._click_relabel_class_id}: "
+                            f"{self._class_name(self._click_relabel_class_id)}。"
+                        )
+                    else:
+                        self._emit_selection_changed()
+                        self.update()
+                return
 
         if event.button() == Qt.MouseButton.LeftButton and self._can_edit_existing_annotation():
             hit = self._hit_test(image_pos)
@@ -669,6 +802,23 @@ class AnnotationCanvas(QWidget):
             self.finish_polygon()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_V:
+            if not event.isAutoRepeat() and not self._compare_original_only:
+                self._compare_original_only = True
+                self.update()
+            event.accept()
+            return
+        delta = {
+            Qt.Key.Key_Up: (0, -1),
+            Qt.Key.Key_Down: (0, 1),
+        }.get(event.key())
+        if delta is not None and event.modifiers() in (
+            Qt.KeyboardModifier.NoModifier,
+            Qt.KeyboardModifier.KeypadModifier,
+        ):
+            if self.nudge_selected_annotations(*delta):
+                event.accept()
+                return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.current_tool == "segment":
             self.finish_polygon()
             return
@@ -686,6 +836,21 @@ class AnnotationCanvas(QWidget):
             self.delete_selected()
             return
         super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_V:
+            if not event.isAutoRepeat() and self._compare_original_only:
+                self._compare_original_only = False
+                self.update()
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event) -> None:
+        if self._compare_original_only:
+            self._compare_original_only = False
+            self.update()
+        super().focusOutEvent(event)
 
     def finish_polygon(self) -> None:
         if len(self._current_polygon) < 3:
@@ -741,19 +906,7 @@ class AnnotationCanvas(QWidget):
         if ann_index >= len(self.annotations):
             return
         if mode == "move_ann":
-            targets = sorted(self._selected_indices or {ann_index})
-            for target_index in targets:
-                ann = self.annotations[target_index]
-                x1, y1, x2, y2 = ann.box
-                ann.box = (x1 + delta.x(), y1 + delta.y(), x2 + delta.x(), y2 + delta.y())
-                if ann.polygon:
-                    ann.polygon = [(x + delta.x(), y + delta.y()) for x, y in ann.polygon]
-                if ann.keypoints:
-                    for keypoint in ann.keypoints:
-                        if keypoint.visible == 0:
-                            continue
-                        keypoint.x += delta.x()
-                        keypoint.y += delta.y()
+            self._move_annotations(sorted(self._selected_indices or {ann_index}), delta.x(), delta.y())
             return
 
         ann = self.annotations[ann_index]
@@ -867,6 +1020,9 @@ class AnnotationCanvas(QWidget):
             self.setCursor(Qt.CursorShape.ArrowCursor)
             return
         self._hover_ann_index, self._hover_mode, self._hover_handle_index = hit
+        if self._click_relabel_class_id is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            return
         if self._hover_mode == "move_ann":
             self.setCursor(Qt.CursorShape.SizeAllCursor)
         else:
@@ -901,3 +1057,19 @@ class AnnotationCanvas(QWidget):
 
     def _emit_selection_changed(self) -> None:
         self.selection_changed.emit(self.selected_class_id())
+
+    def _move_annotations(self, targets: list[int], dx: float, dy: float) -> None:
+        for target_index in targets:
+            if not (0 <= target_index < len(self.annotations)):
+                continue
+            ann = self.annotations[target_index]
+            x1, y1, x2, y2 = ann.box
+            ann.box = (x1 + dx, y1 + dy, x2 + dx, y2 + dy)
+            if ann.polygon:
+                ann.polygon = [(x + dx, y + dy) for x, y in ann.polygon]
+            if ann.keypoints:
+                for keypoint in ann.keypoints:
+                    if keypoint.visible == 0:
+                        continue
+                    keypoint.x += dx
+                    keypoint.y += dy

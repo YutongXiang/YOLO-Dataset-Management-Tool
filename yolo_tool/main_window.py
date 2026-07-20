@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Callable
 
 import cv2
-from PyQt6.QtCore import QObject, QThread, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtCore import QObject, QRect, QThread, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QKeySequence, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QColorDialog,
@@ -27,12 +27,16 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,
     QProgressBar,
     QPushButton,
+    QSlider,
     QSizePolicy,
     QSpinBox,
     QSplitter,
     QStatusBar,
+    QStyle,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -57,24 +61,32 @@ from .file_ops import (
     copy_or_move_pairs,
     delete_bound_pair,
     merge_datasets,
+    resolve_target_pair_dirs,
     split_dataset,
     split_image_sets,
 )
 from .models import AnnotationType, ClassDef, ValidationIssue
-from .validators import validate_dataset
+from .validators import collect_class_image_counts, validate_dataset, validate_dataset_with_class_counts
 from .yolo_io import (
+    DATASET_LAYOUT_FLAT,
+    DATASET_LAYOUT_SPLIT,
+    ROOT_IMAGE_SET_NAME,
     collect_label_class_ids,
     copy_annotations,
     detect_dataset_annotation_type,
     discover_image_sets,
+    detect_dataset_layout,
     ensure_directory,
     ensure_label_path,
+    format_exception_message,
     infer_annotation_type,
     inspect_dataset_keypoint_count,
+    load_rgb_image,
     load_dataset_records,
     normalize_user_path,
     parse_yolo_label_file,
-    resolve_dataset_roots_from_image_set,
+    read_text_file,
+    resolve_dataset_roots_from_path,
     safe_exists,
     save_yolo_label_file,
 )
@@ -161,6 +173,172 @@ class SplitDialog(QDialog):
         return self.train_spin.value(), self.val_spin.value()
 
 
+class VisualEnhancementDialog(QDialog):
+    def __init__(self, saturation: int, contrast: int, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("视觉增强")
+        self.setModal(True)
+        self.resize(360, 180)
+
+        self.saturation_slider = QSlider(Qt.Orientation.Horizontal)
+        self.saturation_slider.setRange(0, 200)
+        self.saturation_slider.setValue(int(saturation))
+        self.saturation_value_label = QLabel()
+
+        self.contrast_slider = QSlider(Qt.Orientation.Horizontal)
+        self.contrast_slider.setRange(0, 200)
+        self.contrast_slider.setValue(int(contrast))
+        self.contrast_value_label = QLabel()
+
+        self.saturation_slider.valueChanged.connect(self._update_value_labels)
+        self.contrast_slider.valueChanged.connect(self._update_value_labels)
+
+        form = QFormLayout()
+        form.addRow("饱和度", self._build_slider_row(self.saturation_slider, self.saturation_value_label))
+        form.addRow("对比度", self._build_slider_row(self.contrast_slider, self.contrast_value_label))
+
+        reset_button = QPushButton("重置")
+        close_button = QPushButton("关闭")
+        reset_button.clicked.connect(self.reset_values)
+        close_button.clicked.connect(self.accept)
+
+        button_row = QHBoxLayout()
+        button_row.addStretch(1)
+        button_row.addWidget(reset_button)
+        button_row.addWidget(close_button)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addLayout(button_row)
+
+        self._update_value_labels()
+
+    @staticmethod
+    def _build_slider_row(slider: QSlider, value_label: QLabel) -> QWidget:
+        row_widget = QWidget()
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.addWidget(slider, 1)
+        row_layout.addWidget(value_label)
+        return row_widget
+
+    def _update_value_labels(self) -> None:
+        self.saturation_value_label.setText(f"{self.saturation_slider.value()}%")
+        self.contrast_value_label.setText(f"{self.contrast_slider.value()}%")
+
+    def reset_values(self) -> None:
+        self.saturation_slider.setValue(100)
+        self.contrast_slider.setValue(100)
+
+
+class FineWheelListWidget(QListWidget):
+    def __init__(self, wheel_step_px: int = 12, parent=None) -> None:
+        super().__init__(parent)
+        self._wheel_step_px = max(1, int(wheel_step_px))
+
+    def wheelEvent(self, event) -> None:
+        pixel_delta_y = event.pixelDelta().y()
+        delta_y = pixel_delta_y if pixel_delta_y != 0 else event.angleDelta().y()
+        if delta_y == 0:
+            super().wheelEvent(event)
+        scroll_delta = self._wheel_step_px if delta_y > 0 else -self._wheel_step_px
+        scrollbar = self.verticalScrollBar()
+        scrollbar.setValue(scrollbar.value() - scroll_delta)
+        event.accept()
+
+
+class CheckOnlyImageListWidget(FineWheelListWidget):
+    def _checkbox_hit_rect(self, item: QListWidgetItem) -> QRect:
+        item_rect = self.visualItemRect(item)
+        if not item_rect.isValid():
+            return QRect()
+
+        option = QStyleOptionViewItem()
+        self.initViewItemOption(option)
+        option.rect = item_rect
+        option.features |= QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        option.checkState = item.checkState()
+
+        indicator_rect = self.style().subElementRect(
+            QStyle.SubElement.SE_ItemViewItemCheckIndicator,
+            option,
+            self,
+        )
+        if not indicator_rect.isValid():
+            indicator_width = self.style().pixelMetric(QStyle.PixelMetric.PM_IndicatorWidth, None, self)
+            indicator_height = self.style().pixelMetric(QStyle.PixelMetric.PM_IndicatorHeight, None, self)
+            indicator_rect = QRect(
+                item_rect.left() + 8,
+                item_rect.center().y() - max(1, indicator_height) // 2,
+                max(1, indicator_width),
+                max(1, indicator_height),
+            )
+
+        expanded_rect = indicator_rect.adjusted(-6, -4, 10, 4)
+        return expanded_rect.intersected(item_rect)
+
+    @staticmethod
+    def _toggle_item_check_state(item: QListWidgetItem) -> None:
+        item.setCheckState(
+            Qt.CheckState.Unchecked
+            if item.checkState() == Qt.CheckState.Checked
+            else Qt.CheckState.Checked
+        )
+
+    def mousePressEvent(self, event) -> None:
+        position = event.position().toPoint()
+        item = self.itemAt(position)
+        if item is None:
+            super().mousePressEvent(event)
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._checkbox_hit_rect(item).contains(position):
+            self._toggle_item_check_state(item)
+            self.setFocus()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            item = self.currentItem()
+            if item is not None:
+                self._toggle_item_check_state(item)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+
+class SplitDialog(QDialog):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("数据集拆分")
+        self.resize(360, 180)
+        self.train_spin = QDoubleSpinBox()
+        self.val_spin = QDoubleSpinBox()
+        self.train_spin.setRange(0.0, 1.0)
+        self.val_spin.setRange(0.0, 1.0)
+        self.train_spin.setSingleStep(0.05)
+        self.val_spin.setSingleStep(0.05)
+        self.train_spin.setValue(0.7)
+        self.val_spin.setValue(0.3)
+
+        form = QFormLayout()
+        form.addRow("训练集比例", self.train_spin)
+        form.addRow("验证集比例", self.val_spin)
+        form.addRow("拆分说明", QLabel("仅输出 train / val；且 train + val 需 <= 1"))
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(buttons)
+
+    def ratios(self) -> tuple[float, float]:
+        return self.train_spin.value(), self.val_spin.value()
+
+
 @dataclass
 class ImageSetLoadResult:
     token: int
@@ -177,6 +355,7 @@ class ImageSetLoadResult:
 class DatasetLoadResult:
     token: int
     manual_path_mode: bool
+    dataset_layout_mode: str
     dataset_root: Path
     images_root: Path
     labels_root: Path
@@ -185,26 +364,63 @@ class DatasetLoadResult:
     dataset_keypoint_count: int
     dataset_keypoint_requires_input: bool
     dataset_keypoint_message: str
+    default_set_name: str
     active_set_name: str
     active_set: ImageSetLoadResult
     prompt_for_classes: bool
 
 
+@dataclass
+class ValidationRunResult:
+    token: int
+    issues: list[ValidationIssue]
+    class_image_counts_by_set: dict[str, dict[int, int]]
+
+
+class TaskCancelled(Exception):
+    """Raised when a background task is cancelled via the progress dialog."""
+
+
 class BackgroundWorker(QObject):
     finished = pyqtSignal(object)
     failed = pyqtSignal(str)
+    progress = pyqtSignal(str, int, int)
+    cancelled = pyqtSignal()
 
-    def __init__(self, func: Callable[[], object]) -> None:
+    def __init__(self, func: Callable[..., object]) -> None:
         super().__init__()
         self._func = func
+        self._cancel_flag = False
+
+    def cancel(self) -> None:
+        self._cancel_flag = True
 
     def run(self) -> None:
         try:
-            result = self._func()
+            try:
+                result = self._func(self._emit_progress)
+            except TypeError:
+                try:
+                    result = self._func()
+                except Exception as exc:
+                    self.failed.emit(format_exception_message(exc))
+                    return
+            if self._cancel_flag:
+                self.cancelled.emit()
+                return
+            self.finished.emit(result)
+        except TaskCancelled:
+            self.cancelled.emit()
         except Exception as exc:
-            self.failed.emit(str(exc))
-            return
-        self.finished.emit(result)
+            self.failed.emit(format_exception_message(exc))
+
+    def _is_cancelled(self) -> bool:
+        return self._cancel_flag
+
+    def _emit_progress(self, message: str, current: int, total: int) -> None:
+        if self._cancel_flag:
+            raise TaskCancelled()
+        self.progress.emit(message, int(current), int(total))
 
 
 class MainWindow(QMainWindow):
@@ -220,12 +436,14 @@ class MainWindow(QMainWindow):
         self.image_sets: dict[str, tuple[Path, Path]] = {}
         self.current_set_name = ""
         self.manual_path_mode = False
+        self.dataset_layout_mode = DATASET_LAYOUT_SPLIT
         self.records = []
         self.validation_issues: list[ValidationIssue] = []
         self.current_row = -1
         self._loading_image = False
         self._syncing_class_combo = False
         self._syncing_selected_class_combo = False
+        self._syncing_click_relabel_combo = False
         self._updating_tool_combo = False
         self.dataset_annotation_type: AnnotationType | None = None
         self._focus_mode = False
@@ -238,11 +456,22 @@ class MainWindow(QMainWindow):
         self._dataset_task_worker: BackgroundWorker | None = None
         self._validation_task_thread: QThread | None = None
         self._validation_task_worker: BackgroundWorker | None = None
+        self._load_progress_dialog: QProgressDialog | None = None
+        self._image_list_build_timer = QTimer(self)
+        self._image_list_build_timer.setSingleShot(True)
+        self._image_list_build_timer.timeout.connect(self._build_next_image_list_batch)
+        self._pending_image_set_result: ImageSetLoadResult | None = None
+        self._pending_image_list_default_row = -1
+        self._pending_image_list_display_name = ""
+        self._image_list_build_index = 0
         self._load_token = 0
         self._validation_token = 0
         self._thumbnail_token = 0
         self._thumbnail_rows: list[int] = []
+        self._image_list_batch_size = 400
         self.dataset_keypoint_count = 0
+        self.display_saturation = 100
+        self.display_contrast = 100
         try:
             configured_line_width = float(
                 self.config.get("annotation_line_width", ANNOTATION_LINE_WIDTH_DEFAULT)
@@ -264,6 +493,7 @@ class MainWindow(QMainWindow):
         self.canvas.set_classes(self.class_defs)
         self.canvas.set_pose_keypoint_count(self.dataset_keypoint_count)
         self.canvas.set_annotation_line_width(self.annotation_line_width)
+        self.canvas.set_visual_enhancement(self.display_saturation, self.display_contrast)
         self._on_tool_changed()
 
     def _build_ui(self) -> None:
@@ -345,16 +575,27 @@ class MainWindow(QMainWindow):
         nav_row.addWidget(prev_button)
         nav_row.addWidget(next_button)
 
-        self.image_set_list = QListWidget()
+        self.image_set_list = FineWheelListWidget(wheel_step_px=12)
         self.image_set_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.image_set_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.image_set_list.verticalScrollBar().setSingleStep(12)
         self.image_set_list.currentRowChanged.connect(self._on_image_set_changed)
         self.image_set_list.itemSelectionChanged.connect(self._update_dataset_info)
 
-        self.image_list = QListWidget()
-        self.image_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.image_list = CheckOnlyImageListWidget(wheel_step_px=12)
+        self.image_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.image_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.image_list.verticalScrollBar().setSingleStep(12)
+        self.image_list.setUniformItemSizes(True)
+        self.image_list.setSpacing(0)
         self.image_list.currentRowChanged.connect(self.open_image_at_row)
         self.image_list.itemSelectionChanged.connect(self._update_dataset_info)
-        self.image_list.setIconSize(QPixmap(96, 96).size())
+        self.image_list.itemChanged.connect(lambda *_args: self._update_dataset_info())
+        self.image_name_search_edit = QLineEdit()
+        self.image_name_search_edit.setPlaceholderText("输入图片名后回车定位")
+        self.image_name_search_edit.returnPressed.connect(self.locate_image_by_name)
+        locate_image_button = QPushButton("定位图片")
+        locate_image_button.clicked.connect(self.locate_image_by_name)
 
         path_row_1 = QHBoxLayout()
         path_row_1.addWidget(self.images_dir_edit, 1)
@@ -368,6 +609,10 @@ class MainWindow(QMainWindow):
         action_row.addWidget(clear_button)
         action_row.addWidget(apply_path_button)
 
+        search_row = QHBoxLayout()
+        search_row.addWidget(self.image_name_search_edit, 1)
+        search_row.addWidget(locate_image_button)
+
         layout.addLayout(path_row_1)
         layout.addLayout(path_row_2)
         layout.addLayout(action_row)
@@ -377,6 +622,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.image_set_list)
         layout.addWidget(self.dataset_info_label)
         layout.addLayout(nav_row)
+        layout.addLayout(search_row)
         layout.addWidget(self.image_list, 1)
         return widget
 
@@ -389,6 +635,7 @@ class MainWindow(QMainWindow):
         self.canvas.annotations_changed.connect(self._on_canvas_annotations_changed)
         self.canvas.status_message.connect(self._show_status)
         self.canvas.selection_changed.connect(self._on_canvas_selection_changed)
+        self.canvas.error_message.connect(self._show_canvas_error)
 
         toolbar_group = QGroupBox("标注工具")
         toolbar_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
@@ -436,6 +683,7 @@ class MainWindow(QMainWindow):
         clear_button = QPushButton("清空当前")
         delete_ann_button = QPushButton("删除标注")
         apply_class_button = QPushButton("应用到选中")
+        visual_enhancement_button = QPushButton("视觉增强")
         prev_image_button = QPushButton("上一张")
         next_image_button = QPushButton("下一张")
         self.focus_mode_button = QPushButton("专注标注")
@@ -450,6 +698,7 @@ class MainWindow(QMainWindow):
         clear_button.clicked.connect(self.clear_current_annotations)
         delete_ann_button.clicked.connect(self.canvas.delete_selected)
         apply_class_button.clicked.connect(self.apply_current_class_to_selection)
+        visual_enhancement_button.clicked.connect(self.show_visual_enhancement_dialog)
         prev_image_button.clicked.connect(self.show_previous_image)
         next_image_button.clicked.connect(self.show_next_image)
         self.focus_mode_button.clicked.connect(self.toggle_focus_mode)
@@ -462,6 +711,7 @@ class MainWindow(QMainWindow):
         clear_button.setText("清空")
         delete_ann_button.setText("删标注")
         apply_class_button.setText("应用")
+        visual_enhancement_button.setText("视觉增强")
         prev_image_button.setText("<")
         next_image_button.setText(">")
         self.focus_mode_button.setText("专注")
@@ -475,6 +725,7 @@ class MainWindow(QMainWindow):
             clear_button,
             delete_ann_button,
             apply_class_button,
+            visual_enhancement_button,
             prev_image_button,
             next_image_button,
             self.focus_mode_button,
@@ -495,6 +746,7 @@ class MainWindow(QMainWindow):
         toolbar_top_row.addWidget(line_width_label)
         toolbar_top_row.addWidget(self.line_width_spin)
         toolbar_top_row.addWidget(apply_class_button)
+        toolbar_top_row.addWidget(visual_enhancement_button)
         toolbar_top_row.addStretch(1)
         toolbar_top_row.addWidget(self.focus_mode_button)
 
@@ -575,8 +827,20 @@ class MainWindow(QMainWindow):
         self.selected_ann_class_combo = QComboBox()
         self.selected_ann_class_combo.setEnabled(False)
         self.selected_ann_class_combo.currentIndexChanged.connect(self._on_selected_annotation_class_changed)
+        self.click_relabel_class_combo = QComboBox()
+        self.click_relabel_class_combo.currentIndexChanged.connect(self._on_click_relabel_class_changed)
+        self.click_relabel_toggle_button = QPushButton("点击改类")
+        self.click_relabel_toggle_button.setCheckable(True)
+        self.click_relabel_toggle_button.toggled.connect(self._on_click_relabel_toggled)
+        self.click_relabel_toggle_button.setProperty("compact", True)
+        self.click_relabel_toggle_button.setFixedHeight(30)
+        self.click_relabel_hint_label = QLabel("选择目标类别后开启，左键单击标注框即可连续修改类别。")
+        self.click_relabel_hint_label.setWordWrap(True)
         selected_layout.addRow("当前状态", self.selected_ann_info_label)
-        selected_layout.addRow("标注类别", self.selected_ann_class_combo)
+        selected_layout.addRow("当前类别", self.selected_ann_class_combo)
+        selected_layout.addRow("批量改类", self.click_relabel_class_combo)
+        selected_layout.addRow("", self.click_relabel_toggle_button)
+        selected_layout.addRow("", self.click_relabel_hint_label)
 
         self.class_table = QTableWidget(0, 3)
         self.class_table.setHorizontalHeaderLabels(["ID", "名称", "颜色"])
@@ -621,12 +885,13 @@ class MainWindow(QMainWindow):
         delete_issue_button.clicked.connect(self.delete_selected_issues)
         delete_selected_button = QPushButton("删除所选图片")
         delete_selected_button.clicked.connect(self.delete_selected_images)
-        copy_button = QPushButton("批量复制")
-        move_button = QPushButton("批量移动")
-        rename_button = QPushButton("批量重命名")
+        copy_button = QPushButton("复制选中图片")
+        move_button = QPushButton("移动选中图片")
+        rename_button = QPushButton("重命名选中图片")
         split_button = QPushButton("数据集拆分")
         merge_button = QPushButton("数据集合并")
-        export_button = QPushButton("导出当前数据集")
+        export_button = QPushButton("导出选中图片")
+        empty_label_button = QPushButton("生成空标签")
 
         copy_button.clicked.connect(lambda: self.copy_or_move_selected(move=False))
         move_button.clicked.connect(lambda: self.copy_or_move_selected(move=True))
@@ -634,6 +899,7 @@ class MainWindow(QMainWindow):
         split_button.clicked.connect(self.split_current_dataset)
         merge_button.clicked.connect(self.merge_other_datasets)
         export_button.clicked.connect(self.export_current_dataset)
+        empty_label_button.clicked.connect(self.generate_empty_labels)
 
         self.issue_table = QTableWidget(0, 5)
         self.issue_table.setHorizontalHeaderLabels(["级别", "编码", "文件", "行号", "说明"])
@@ -643,6 +909,15 @@ class MainWindow(QMainWindow):
         self.issue_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.issue_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.issue_table.cellDoubleClicked.connect(self.locate_issue_row)
+        self.class_report_summary_label = QLabel("类别图片数报告：未生成")
+        self.class_report_summary_label.setWordWrap(True)
+        self.class_report_table = QTableWidget(0, 0)
+        self.class_report_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.class_report_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.class_report_table.verticalHeader().setVisible(False)
+        class_report_header = self.class_report_table.horizontalHeader()
+        class_report_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        class_report_header.setStretchLastSection(True)
 
         layout.addWidget(validate_button)
         layout.addWidget(delete_issue_button)
@@ -653,7 +928,10 @@ class MainWindow(QMainWindow):
         layout.addWidget(split_button)
         layout.addWidget(merge_button)
         layout.addWidget(export_button)
+        layout.addWidget(empty_label_button)
         layout.addWidget(self.issue_table, 1)
+        layout.addWidget(self.class_report_summary_label)
+        layout.addWidget(self.class_report_table, 1)
         return widget
 
     def _build_label_preview_tab(self) -> QWidget:
@@ -684,19 +962,19 @@ class MainWindow(QMainWindow):
 
         self.label_preview_path_label.setText(f"当前标签文件：{current_label_path}")
         if not current_label_path.exists():
-            self.label_preview_text.setPlainText("当前图片暂无标签内容。")
+            self.label_preview_text.setPlainText("（无标签文件）")
             return
 
         try:
-            content = current_label_path.read_text(encoding="utf-8")
-        except OSError as exc:
+            content = read_text_file(current_label_path, "标签文件")
+        except (OSError, UnicodeError, MemoryError) as exc:
             self.label_preview_text.setPlainText(f"读取标签失败：{exc}")
             return
 
         if content.strip():
             self.label_preview_text.setPlainText(content)
         else:
-            self.label_preview_text.setPlainText("当前图片暂无标签内容。")
+            self.label_preview_text.setPlainText("（空标签 — 标签文件存在但无内容，已计入标注进度）")
 
     def _apply_style(self) -> None:
         self.setStyleSheet(
@@ -717,6 +995,12 @@ class MainWindow(QMainWindow):
             }
             QPushButton:hover {
                 background: #20486f;
+            }
+            QPushButton:checked {
+                background: #c05621;
+            }
+            QPushButton:checked:hover {
+                background: #dd6b20;
             }
             QPushButton[compact="true"] {
                 padding: 5px 10px;
@@ -777,8 +1061,8 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+S"), self, self.save_current_annotations)
         QShortcut(QKeySequence("Ctrl+Z"), self, self.canvas.undo)
         QShortcut(QKeySequence("Ctrl+Y"), self, self.canvas.redo)
-        QShortcut(QKeySequence(Qt.Key.Key_Left), self, self.show_previous_image)
-        QShortcut(QKeySequence(Qt.Key.Key_Right), self, self.show_next_image)
+        QShortcut(QKeySequence(Qt.Key.Key_Left), self, lambda: self._handle_arrow_shortcut(Qt.Key.Key_Left))
+        QShortcut(QKeySequence(Qt.Key.Key_Right), self, lambda: self._handle_arrow_shortcut(Qt.Key.Key_Right))
         QShortcut(QKeySequence("A"), self, self.show_previous_image)
         QShortcut(QKeySequence("D"), self, self.show_next_image)
         QShortcut(QKeySequence("1"), self, lambda: self._set_tool_by_value("select"))
@@ -787,6 +1071,23 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("4"), self, lambda: self._set_tool_by_value("pose"))
         QShortcut(QKeySequence(Qt.Key.Key_F11), self, self.toggle_focus_mode)
         QShortcut(QKeySequence(Qt.Key.Key_Delete), self, self._delete_context)
+
+    def _handle_arrow_shortcut(self, key: Qt.Key) -> None:
+        if self.canvas.hasFocus() and self.canvas.has_selection():
+            delta_map = {
+                Qt.Key.Key_Left: (-1, 0),
+                Qt.Key.Key_Right: (1, 0),
+                Qt.Key.Key_Up: (0, -1),
+                Qt.Key.Key_Down: (0, 1),
+            }
+            delta = delta_map.get(key)
+            if delta is not None:
+                self.canvas.nudge_selected_annotations(*delta)
+                return
+        if key == Qt.Key.Key_Left:
+            self.show_previous_image()
+        elif key == Qt.Key.Key_Right:
+            self.show_next_image()
 
     def _load_geometry(self) -> None:
         raw = self.config.get("window_geometry", "")
@@ -824,10 +1125,15 @@ class MainWindow(QMainWindow):
 
     def _refresh_class_views(self) -> None:
         self.class_table.setRowCount(0)
+        current_class_value = self.class_combo.currentData()
+        selected_class_value = self.selected_ann_class_combo.currentData()
+        click_relabel_value = self.click_relabel_class_combo.currentData()
         self.class_combo.blockSignals(True)
         self.selected_ann_class_combo.blockSignals(True)
+        self.click_relabel_class_combo.blockSignals(True)
         self.class_combo.clear()
         self.selected_ann_class_combo.clear()
+        self.click_relabel_class_combo.clear()
         for class_def in self.class_defs:
             row = self.class_table.rowCount()
             self.class_table.insertRow(row)
@@ -840,13 +1146,37 @@ class MainWindow(QMainWindow):
             self.class_table.setItem(row, 2, color_item)
             self.class_combo.addItem(f"{class_def.class_id} - {class_def.name}", class_def.class_id)
             self.selected_ann_class_combo.addItem(f"{class_def.class_id} - {class_def.name}", class_def.class_id)
+            self.click_relabel_class_combo.addItem(f"{class_def.class_id} - {class_def.name}", class_def.class_id)
         self.class_combo.blockSignals(False)
         self.selected_ann_class_combo.blockSignals(False)
+        self.click_relabel_class_combo.blockSignals(False)
         if self.class_defs:
-            self.class_combo.setCurrentIndex(0)
-            self.canvas.set_current_class_id(self.class_defs[0].class_id)
-            self.selected_ann_class_combo.setCurrentIndex(0)
+            self._restore_combo_value(self.class_combo, current_class_value)
+            self._restore_combo_value(self.selected_ann_class_combo, selected_class_value)
+            self._restore_combo_value(self.click_relabel_class_combo, click_relabel_value)
+            self.canvas.set_current_class_id(int(self.class_combo.currentData()))
+        else:
+            self.click_relabel_toggle_button.setChecked(False)
         self._update_class_color_preview()
+        self._sync_click_relabel_mode()
+
+    @staticmethod
+    def _restore_combo_value(combo: QComboBox, value: object) -> None:
+        if combo.count() <= 0:
+            return
+        if value is not None:
+            for index in range(combo.count()):
+                if combo.itemData(index) == value:
+                    combo.setCurrentIndex(index)
+                    return
+        combo.setCurrentIndex(0)
+
+    def _sync_click_relabel_mode(self) -> None:
+        target_value = self.click_relabel_class_combo.currentData()
+        enabled = self.click_relabel_toggle_button.isChecked() and target_value is not None
+        self.canvas.set_click_relabel_class_id(int(target_value) if enabled else None)
+        self.click_relabel_toggle_button.setEnabled(target_value is not None)
+        self.click_relabel_toggle_button.setText("退出点击改类" if enabled else "点击改类")
 
     @staticmethod
     def _default_class_color(index: int) -> str:
@@ -956,9 +1286,137 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(message, 5000)
         self.log(message)
 
+    def _show_canvas_error(self, title: str, message: str) -> None:
+        self.log(message.replace("\n", " | "))
+        QMessageBox.warning(self, title, message)
+
     def log(self, message: str) -> None:
         timestamp = datetime.now().strftime("%H:%M:%S")
         self.log_output.append(f"[{timestamp}] {message}")
+
+    def _show_load_progress_dialog(self, title: str, label_text: str) -> None:
+        if self._load_progress_dialog is None:
+            dialog = QProgressDialog(self)
+            dialog.setMinimumDuration(0)
+            dialog.setWindowModality(Qt.WindowModality.WindowModal)
+            dialog.setAutoClose(False)
+            dialog.setAutoReset(False)
+            dialog.setCancelButtonText("取消")
+            dialog.canceled.connect(self._cancel_dataset_task)
+            self._load_progress_dialog = dialog
+        self._load_progress_dialog.setWindowTitle(title)
+        self._load_progress_dialog.setLabelText(label_text)
+        self._load_progress_dialog.setRange(0, 0)
+        self._load_progress_dialog.setValue(0)
+        self._load_progress_dialog.show()
+
+    def _update_load_progress(self, message: str, current: int, total: int) -> None:
+        if self._load_progress_dialog is None:
+            return
+        self._load_progress_dialog.setLabelText(message)
+        if total > 0:
+            self._load_progress_dialog.setRange(0, total)
+            self._load_progress_dialog.setValue(max(0, min(current, total)))
+        else:
+            self._load_progress_dialog.setRange(0, 0)
+        self.statusBar().showMessage(message)
+
+    def _hide_load_progress_dialog(self) -> None:
+        if self._load_progress_dialog is None:
+            return
+        self._load_progress_dialog.hide()
+
+    def _cancel_dataset_task(self) -> None:
+        """Cancel the currently running dataset load task."""
+        worker = getattr(self, "_dataset_task_worker", None)
+        if worker is not None:
+            worker.cancel()
+        self._hide_load_progress_dialog()
+        self.log("已取消数据集加载。")
+        self.statusBar().showMessage("已取消数据集加载。", 5000)
+
+    def _cancel_validation_task(self) -> None:
+        """Cancel the currently running validation task."""
+        worker = getattr(self, "_validation_task_worker", None)
+        if worker is not None:
+            worker.cancel()
+        self._hide_validation_progress_dialog()
+        self.log("已取消校验。")
+        self.statusBar().showMessage("已取消校验。", 5000)
+
+    def _show_validation_progress_dialog(self, label_text: str) -> None:
+        self._show_load_progress_dialog("一键校验", label_text)
+
+    def _update_validation_progress(self, message: str, current: int, total: int) -> None:
+        self._update_load_progress(message, current, total)
+
+    def _hide_validation_progress_dialog(self) -> None:
+        self._hide_load_progress_dialog()
+
+    def _prepare_image_list_build(self, result: ImageSetLoadResult, display_set_name: str) -> None:
+        self._image_list_build_timer.stop()
+        self._pending_image_set_result = result
+        self._pending_image_list_display_name = display_set_name
+        self._pending_image_list_default_row = self._default_image_row(self.records)
+        self._image_list_build_index = 0
+
+        self.image_list.blockSignals(True)
+        self.image_list.clear()
+        self.image_list.blockSignals(False)
+        self._update_progress_summary()
+        self.statusBar().showMessage(f"正在填充图片列表 {display_set_name} ...")
+        self._image_list_build_timer.start(0)
+
+    def _build_next_image_list_batch(self) -> None:
+        result = self._pending_image_set_result
+        if result is None:
+            return
+
+        start = self._image_list_build_index
+        end = min(start + self._image_list_batch_size, len(self.records))
+        self.image_list.blockSignals(True)
+        for index in range(start, end):
+            record = self.records[index]
+            item = QListWidgetItem(record.image_path.name)
+            item.setData(Qt.ItemDataRole.UserRole, index)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            self.image_list.addItem(item)
+            self._update_image_list_item_state(index)
+        self.image_list.blockSignals(False)
+
+        self._image_list_build_index = end
+        self.statusBar().showMessage(
+            f"正在填充图片列表 {self._pending_image_list_display_name} ... {end}/{len(self.records)}"
+        )
+
+        if end < len(self.records):
+            self._image_list_build_timer.start(0)
+            return
+
+        self._finalize_image_set_load_ui(result, self._pending_image_list_display_name, self._pending_image_list_default_row)
+        self._pending_image_set_result = None
+        self._pending_image_list_display_name = ""
+        self._pending_image_list_default_row = -1
+        self._image_list_build_index = 0
+        self._hide_load_progress_dialog()
+
+    def _finalize_image_set_load_ui(self, result: ImageSetLoadResult, display_set_name: str, default_row: int) -> None:
+        try:
+            if default_row >= 0:
+                self.image_list.setCurrentRow(default_row)
+            else:
+                self.canvas.clear_view()
+                self.image_meta_label.setText("当前图片：未加载")
+                self._refresh_label_preview()
+                self._update_progress_summary()
+            self._sync_tool_with_dataset_type()
+            if result.mixed_annotation_types:
+                self.log("检测到当前数据集存在多种标注类型，工具将按首个类型锁定，建议先清理数据。")
+            self.log(f"已加载图片集 {display_set_name}，图片 {len(self.records)} 张。")
+            self.statusBar().showMessage(f"已加载图片集 {display_set_name}，图片 {len(self.records)} 张。", 5000)
+        except Exception as exc:
+            self.log(f"完成图片集加载 UI 时出错：{format_exception_message(exc)}")
 
     def _start_background_task(
         self,
@@ -966,6 +1424,7 @@ class MainWindow(QMainWindow):
         func: Callable[[], object],
         on_success: Callable[[object], None],
         on_error: Callable[[str], None],
+        on_progress: Callable[[str, int, int], None] | None = None,
     ) -> bool:
         thread_attr = f"_{task_type}_task_thread"
         worker_attr = f"_{task_type}_task_worker"
@@ -979,10 +1438,15 @@ class MainWindow(QMainWindow):
         thread.started.connect(worker.run)
         worker.finished.connect(on_success)
         worker.failed.connect(on_error)
+        worker.cancelled.connect(lambda: thread.quit())
+        if on_progress is not None:
+            worker.progress.connect(on_progress)
         worker.finished.connect(thread.quit)
         worker.failed.connect(thread.quit)
+        worker.cancelled.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
         worker.failed.connect(worker.deleteLater)
+        worker.cancelled.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
         thread.finished.connect(lambda: setattr(self, thread_attr, None))
         thread.finished.connect(lambda: setattr(self, worker_attr, None))
@@ -991,10 +1455,31 @@ class MainWindow(QMainWindow):
         thread.start()
         return True
 
-    def _build_image_set_load_result(self, token: int, set_name: str, images_dir: Path, labels_dir: Path) -> ImageSetLoadResult:
-        dataset_annotation_type, mixed_annotation_types = detect_dataset_annotation_type(labels_dir)
-        label_class_ids = collect_label_class_ids(labels_dir)
-        records = load_dataset_records(images_dir, labels_dir)
+    def _build_image_set_load_result(
+        self,
+        token: int,
+        set_name: str,
+        images_dir: Path,
+        labels_dir: Path,
+        progress: Callable[[str, int, int], None] | None = None,
+    ) -> ImageSetLoadResult:
+        display_set_name = self._display_image_set_name(set_name)
+        dataset_annotation_type, mixed_annotation_types = detect_dataset_annotation_type(
+            labels_dir,
+            progress=progress,
+            progress_message=f"正在检测标注类型：{display_set_name}",
+        )
+        label_class_ids = collect_label_class_ids(
+            labels_dir,
+            progress=progress,
+            progress_message=f"正在统计类别 ID：{display_set_name}",
+        )
+        records = load_dataset_records(
+            images_dir,
+            labels_dir,
+            progress=progress,
+            progress_message=f"正在扫描图片：{display_set_name}",
+        )
         return ImageSetLoadResult(
             token=token,
             set_name=set_name,
@@ -1005,6 +1490,52 @@ class MainWindow(QMainWindow):
             mixed_annotation_types=mixed_annotation_types,
             label_class_ids=label_class_ids,
         )
+
+    @staticmethod
+    def _display_image_set_name(set_name: str) -> str:
+        return "全部图片" if set_name == ROOT_IMAGE_SET_NAME else set_name
+
+    def _choose_default_image_set(
+        self,
+        image_sets: list[tuple[str, Path, Path]],
+        preloaded_records: dict[str, list] | None = None,
+        progress: Callable[[str, int, int], None] | None = None,
+    ) -> tuple[str, Path, Path]:
+        if not image_sets:
+            raise FileNotFoundError("未找到可加载的图片集。")
+        total_sets = len(image_sets)
+        cached_records = preloaded_records or {}
+        for index, (set_name, images_dir, labels_dir) in enumerate(image_sets, start=1):
+            records = cached_records.get(set_name)
+            if records is None:
+                records = load_dataset_records(
+                    images_dir,
+                    labels_dir,
+                    progress=progress,
+                    progress_message=f"正在检查未完成图片集：{self._display_image_set_name(set_name)}",
+                )
+            if any(not record.annotated for record in records):
+                if progress is not None:
+                    progress("正在确定默认图片集", index, total_sets)
+                return set_name, images_dir, labels_dir
+            if progress is not None:
+                progress("正在确定默认图片集", index, total_sets)
+        return image_sets[0]
+
+    @staticmethod
+    def _infer_layout_mode_from_image_sets(image_sets: list[tuple[str, Path, Path]]) -> str:
+        if len(image_sets) == 1 and image_sets[0][0] == ROOT_IMAGE_SET_NAME:
+            return DATASET_LAYOUT_FLAT
+        return DATASET_LAYOUT_SPLIT
+
+    @staticmethod
+    def _default_image_row(records: list) -> int:
+        if not records:
+            return -1
+        for index, record in enumerate(records):
+            if not record.annotated:
+                return index
+        return 0
 
     def _start_standard_dataset_load(
         self,
@@ -1017,29 +1548,51 @@ class MainWindow(QMainWindow):
         if self._dataset_task_thread is not None and self._dataset_task_thread.isRunning():
             QMessageBox.information(self, "正在加载", "当前已有数据集加载任务，请稍候。")
             return
-        if self._dataset_task_thread is not None and self._dataset_task_thread.isRunning():
-            QMessageBox.information(self, "正在加载", "当前已有图片集加载任务，请稍候。")
-            return
-        if self._dataset_task_thread is not None and self._dataset_task_thread.isRunning():
-            QMessageBox.information(self, "正在加载", "当前已有图片集加载任务，请稍候。")
-            return
         self._load_token += 1
         token = self._load_token
+        self._show_load_progress_dialog("加载数据集", "正在准备加载数据集...")
 
-        def task() -> DatasetLoadResult:
+        def task(progress: Callable[[str, int, int], None]) -> DatasetLoadResult:
+            progress("正在识别图片集...", 0, 0)
             image_sets = discover_image_sets(images_root, labels_root)
-            dataset_class_ids = sorted({class_id for _, _, lbl_dir in image_sets for class_id in collect_label_class_ids(lbl_dir)})
+            dataset_layout_mode = self._infer_layout_mode_from_image_sets(image_sets)
+            total_sets = len(image_sets)
+            dataset_class_ids_set: set[int] = set()
+            for index, (set_name, _img_dir, lbl_dir) in enumerate(image_sets, start=1):
+                dataset_class_ids_set.update(
+                    collect_label_class_ids(
+                        lbl_dir,
+                        progress=progress,
+                        progress_message=f"正在汇总类别：{self._display_image_set_name(set_name)}",
+                    )
+                )
+                progress(f"正在汇总类别：{self._display_image_set_name(set_name)}", index, total_sets)
+            dataset_class_ids = sorted(dataset_class_ids_set)
             dataset_keypoint_count, dataset_keypoint_requires_input, dataset_keypoint_message = inspect_dataset_keypoint_count(
-                [lbl_dir for _, _, lbl_dir in image_sets]
+                [lbl_dir for _, _, lbl_dir in image_sets],
+                progress=progress,
+                progress_message="正在检查关键点数量",
             )
             mapping = {name: (img_dir, lbl_dir) for name, img_dir, lbl_dir in image_sets}
             if active_set_name not in mapping:
                 raise FileNotFoundError(f"未找到图片集：{active_set_name}")
             active_images_dir, active_labels_dir = mapping[active_set_name]
-            active_result = self._build_image_set_load_result(token, active_set_name, active_images_dir, active_labels_dir)
+            active_result = self._build_image_set_load_result(
+                token,
+                active_set_name,
+                active_images_dir,
+                active_labels_dir,
+                progress=progress,
+            )
+            default_set_name, _, _ = self._choose_default_image_set(
+                image_sets,
+                preloaded_records={active_set_name: active_result.records},
+                progress=progress,
+            )
             return DatasetLoadResult(
                 token=token,
                 manual_path_mode=False,
+                dataset_layout_mode=dataset_layout_mode,
                 dataset_root=dataset_root,
                 images_root=images_root,
                 labels_root=labels_root,
@@ -1048,12 +1601,20 @@ class MainWindow(QMainWindow):
                 dataset_keypoint_count=dataset_keypoint_count,
                 dataset_keypoint_requires_input=dataset_keypoint_requires_input,
                 dataset_keypoint_message=dataset_keypoint_message,
+                default_set_name=default_set_name,
                 active_set_name=active_set_name,
                 active_set=active_result,
                 prompt_for_classes=prompt_for_classes,
             )
 
-        if not self._start_background_task("dataset", task, self._apply_dataset_load_result, self._on_dataset_load_failed):
+        if not self._start_background_task(
+            "dataset",
+            task,
+            self._apply_dataset_load_result,
+            self._on_dataset_load_failed,
+            on_progress=self._update_load_progress,
+        ):
+            self._hide_load_progress_dialog()
             QMessageBox.information(self, "正在加载", "当前已有数据集加载任务，请稍候。")
             return
         self.statusBar().showMessage("正在加载数据集...")
@@ -1064,18 +1625,28 @@ class MainWindow(QMainWindow):
             return
         self._load_token += 1
         token = self._load_token
+        self._show_load_progress_dialog("加载目录", "正在准备加载图片与标签目录...")
 
-        def task() -> DatasetLoadResult:
+        def task(progress: Callable[[str, int, int], None]) -> DatasetLoadResult:
             normalized_images = ensure_directory(images_dir, "图片目录")
             normalized_labels = ensure_directory(labels_dir, "标签目录", allow_missing=True)
             set_name = normalized_images.name or "当前目录"
-            active_result = self._build_image_set_load_result(token, set_name, normalized_images, normalized_labels)
+            active_result = self._build_image_set_load_result(
+                token,
+                set_name,
+                normalized_images,
+                normalized_labels,
+                progress=progress,
+            )
             dataset_keypoint_count, dataset_keypoint_requires_input, dataset_keypoint_message = inspect_dataset_keypoint_count(
-                [normalized_labels]
+                [normalized_labels],
+                progress=progress,
+                progress_message="正在检查关键点数量",
             )
             return DatasetLoadResult(
                 token=token,
                 manual_path_mode=True,
+                dataset_layout_mode="manual",
                 dataset_root=normalized_images.parent,
                 images_root=normalized_images.parent,
                 labels_root=normalized_labels.parent,
@@ -1084,12 +1655,20 @@ class MainWindow(QMainWindow):
                 dataset_keypoint_count=dataset_keypoint_count,
                 dataset_keypoint_requires_input=dataset_keypoint_requires_input,
                 dataset_keypoint_message=dataset_keypoint_message,
+                default_set_name=set_name,
                 active_set_name=set_name,
                 active_set=active_result,
                 prompt_for_classes=prompt_for_classes,
             )
 
-        if not self._start_background_task("dataset", task, self._apply_dataset_load_result, self._on_dataset_load_failed):
+        if not self._start_background_task(
+            "dataset",
+            task,
+            self._apply_dataset_load_result,
+            self._on_dataset_load_failed,
+            on_progress=self._update_load_progress,
+        ):
+            self._hide_load_progress_dialog()
             QMessageBox.information(self, "正在加载", "当前已有数据集加载任务，请稍候。")
             return
         self.statusBar().showMessage("正在加载图片与标签目录...")
@@ -1097,21 +1676,34 @@ class MainWindow(QMainWindow):
     def _apply_dataset_load_result(self, result: object) -> None:
         if not isinstance(result, DatasetLoadResult) or result.token != self._load_token:
             return
-        self.manual_path_mode = result.manual_path_mode
-        self.dataset_root = result.dataset_root
-        self.images_root = result.images_root
-        self.labels_root = result.labels_root
-        self.image_sets = {name: (img_dir, lbl_dir) for name, img_dir, lbl_dir in result.image_sets}
-        self._populate_image_set_list(result.active_set_name)
-        if result.prompt_for_classes:
-            self._configure_dataset_keypoint_count(
-                result.dataset_keypoint_count,
-                result.dataset_keypoint_requires_input,
-                result.dataset_keypoint_message,
-            )
-        if result.prompt_for_classes:
-            self._configure_classes_for_dataset(result.dataset_class_ids)
-        self._apply_image_set_load_result(result.active_set)
+        try:
+            self._hide_load_progress_dialog()
+            self.manual_path_mode = result.manual_path_mode
+            self.dataset_layout_mode = result.dataset_layout_mode
+            self.dataset_root = result.dataset_root
+            self.images_root = result.images_root
+            self.labels_root = result.labels_root
+            self.image_sets = {name: (img_dir, lbl_dir) for name, img_dir, lbl_dir in result.image_sets}
+            default_set_name = result.default_set_name
+            self._populate_image_set_list(default_set_name)
+            if result.prompt_for_classes:
+                self._configure_dataset_keypoint_count(
+                    result.dataset_keypoint_count,
+                    result.dataset_keypoint_requires_input,
+                    result.dataset_keypoint_message,
+                )
+            if result.prompt_for_classes:
+                self._configure_classes_for_dataset(result.dataset_class_ids)
+            if default_set_name != result.active_set_name:
+                self._start_image_set_load(default_set_name)
+                return
+            self._apply_image_set_load_result(result.active_set)
+        except Exception as exc:
+            self._hide_load_progress_dialog()
+            self.log(f"应用数据集加载结果时出错：{format_exception_message(exc)}")
+            QMessageBox.warning(self, "加载错误", f"处理数据集时发生意外错误：\n{format_exception_message(exc)}")
+        finally:
+            self._hide_load_progress_dialog()
 
     def _start_image_set_load(self, set_name: str) -> None:
         if set_name not in self.image_sets:
@@ -1120,89 +1712,95 @@ class MainWindow(QMainWindow):
         self._load_token += 1
         token = self._load_token
         images_dir, labels_dir = self.image_sets[set_name]
+        display_set_name = self._display_image_set_name(set_name)
+        self._show_load_progress_dialog("加载图片集", f"正在准备加载图片集：{display_set_name}")
 
-        def task() -> ImageSetLoadResult:
-            return self._build_image_set_load_result(token, set_name, images_dir, labels_dir)
+        def task(progress: Callable[[str, int, int], None]) -> ImageSetLoadResult:
+            return self._build_image_set_load_result(token, set_name, images_dir, labels_dir, progress=progress)
 
-        if not self._start_background_task("dataset", task, self._apply_image_set_load_result, self._on_dataset_load_failed):
+        if not self._start_background_task(
+            "dataset",
+            task,
+            self._apply_image_set_load_result,
+            self._on_dataset_load_failed,
+            on_progress=self._update_load_progress,
+        ):
+            self._hide_load_progress_dialog()
             QMessageBox.information(self, "正在加载", "当前已有图片集加载任务，请稍候。")
             return
-        self.statusBar().showMessage(f"正在加载图片集 {set_name} ...")
+        self.statusBar().showMessage(f"正在加载图片集 {display_set_name} ...")
 
     def _apply_image_set_load_result(self, result: object) -> None:
         if not isinstance(result, ImageSetLoadResult) or result.token != self._load_token:
             return
-        self.current_set_name = result.set_name
-        self.images_dir = result.images_dir
-        self.labels_dir = result.labels_dir
-        self.images_dir_edit.setText(str(result.images_dir))
-        self.labels_dir_edit.setText(str(result.labels_dir))
-        self.dataset_annotation_type = result.dataset_annotation_type
-        self.records = result.records
-        self.image_list.blockSignals(True)
-        self.image_list.clear()
-        for index, record in enumerate(self.records):
-            item = QListWidgetItem(record.image_path.name)
-            item.setData(Qt.ItemDataRole.UserRole, index)
-            self.image_list.addItem(item)
-        self.image_list.blockSignals(False)
-        self._refresh_image_list_progress_marks()
-        self._queue_thumbnail_loading()
+        try:
+            self._hide_load_progress_dialog()
+            display_set_name = self._display_image_set_name(result.set_name)
+            self.current_set_name = result.set_name
+            self.images_dir = result.images_dir
+            self.labels_dir = result.labels_dir
+            self.images_dir_edit.setText(str(result.images_dir))
+            self.labels_dir_edit.setText(str(result.labels_dir))
+            self.dataset_annotation_type = result.dataset_annotation_type
+            self.records = result.records
+            self.image_list.blockSignals(True)
+            self.image_list.clear()
+            for index, record in enumerate(self.records):
+                item = QListWidgetItem(record.image_path.name)
+                item.setData(Qt.ItemDataRole.UserRole, index)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                item.setCheckState(Qt.CheckState.Unchecked)
+                self.image_list.addItem(item)
+            self.image_list.blockSignals(False)
+            self._refresh_image_list_progress_marks()
 
-        self.images_dir_label.setText(f"图片集目录：{result.images_dir}")
-        self.labels_dir_label.setText(f"标签集目录：{result.labels_dir}")
-        self.validation_issues = []
-        self.issue_table.setRowCount(0)
-        self.current_row = -1
-        self._update_dataset_info()
+            self.images_dir_label.setText(f"图片集目录：{result.images_dir}")
+            self.labels_dir_label.setText(f"标签集目录：{result.labels_dir}")
+            self.validation_issues = []
+            self.issue_table.setRowCount(0)
+            self._clear_class_report_table()
+            self.current_row = -1
+            self._update_dataset_info()
 
-        if self.records:
-            self.image_list.setCurrentRow(0)
-            self.open_image_at_row(0)
-        else:
-            self.canvas.clear_view()
-            self.image_meta_label.setText("当前图片：未加载")
-            self._refresh_label_preview()
-            self._update_progress_summary()
-        self._sync_tool_with_dataset_type()
-        if result.mixed_annotation_types:
-            self.log("检测到当前数据集存在多种标注类型，工具将按首个类型锁定，建议先清理数据。")
-        self.log(f"已加载图片集 {result.set_name}，图片 {len(self.records)} 张。")
-        self.statusBar().showMessage(f"已加载图片集 {result.set_name}，图片 {len(self.records)} 张。", 5000)
+            default_row = self._default_image_row(self.records)
+            if default_row >= 0:
+                self.image_list.setCurrentRow(default_row)
+            else:
+                self.canvas.clear_view()
+                self.image_meta_label.setText("当前图片：未加载")
+                self._refresh_label_preview()
+                self._update_progress_summary()
+            self._sync_tool_with_dataset_type()
+            if result.mixed_annotation_types:
+                self.log("检测到当前数据集存在多种标注类型，工具将按首个类型锁定，建议先清理数据。")
+            self.log(f"已加载图片集 {result.set_name}，图片 {len(self.records)} 张。")
+            self.statusBar().showMessage(f"已加载图片集 {result.set_name}，图片 {len(self.records)} 张。", 5000)
+        except Exception as exc:
+            self._hide_load_progress_dialog()
+            self.log(f"应用图片集加载结果时出错：{format_exception_message(exc)}")
+            QMessageBox.warning(self, "加载错误", f"处理图片集时发生意外错误：\n{format_exception_message(exc)}")
+        finally:
+            self._hide_load_progress_dialog()
 
     def _on_dataset_load_failed(self, message: str) -> None:
         self._thumbnail_timer.stop()
+        self._image_list_build_timer.stop()
+        self._pending_image_set_result = None
+        self._hide_load_progress_dialog()
         self.statusBar().showMessage("加载失败", 5000)
         QMessageBox.warning(self, "加载失败", message)
 
     def _queue_thumbnail_loading(self) -> None:
         self._thumbnail_timer.stop()
         self._thumbnail_token += 1
-        self._thumbnail_rows = list(range(len(self.records)))
-        if self._thumbnail_rows:
-            self._thumbnail_timer.start(0)
+        self._thumbnail_rows = []
 
     def _load_next_thumbnail_batch(self) -> None:
-        if not self._thumbnail_rows:
-            self._thumbnail_timer.stop()
-            return
-        batch_rows = self._thumbnail_rows[:12]
-        del self._thumbnail_rows[:12]
-        for row in batch_rows:
-            if row < 0 or row >= len(self.records) or row >= self.image_list.count():
-                continue
-            item = self.image_list.item(row)
-            if item is None:
-                continue
-            pixmap = QPixmap(str(self.records[row].image_path))
-            if pixmap.isNull():
-                continue
-            icon = pixmap.scaled(96, 96, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            item.setIcon(QIcon(icon))
+        self._thumbnail_timer.stop()
 
     def browse_images_dir(self) -> None:
         start_dir = self.images_dir_edit.text().strip() or self.config.get("recent_images_dir", str(Path.cwd()))
-        selected = QFileDialog.getExistingDirectory(self, "选择图片集目录", start_dir)
+        selected = QFileDialog.getExistingDirectory(self, "选择数据集目录", start_dir)
         if selected:
             self.images_dir_edit.setText(selected)
 
@@ -1216,6 +1814,10 @@ class MainWindow(QMainWindow):
         self._load_token += 1
         self._validation_token += 1
         self._thumbnail_timer.stop()
+        self._image_list_build_timer.stop()
+        self._pending_image_set_result = None
+        self._hide_load_progress_dialog()
+        self._hide_validation_progress_dialog()
 
         self.dataset_root = Path()
         self.images_root = Path()
@@ -1225,6 +1827,7 @@ class MainWindow(QMainWindow):
         self.image_sets = {}
         self.current_set_name = ""
         self.manual_path_mode = False
+        self.dataset_layout_mode = DATASET_LAYOUT_SPLIT
         self.records = []
         self.validation_issues = []
         self.current_row = -1
@@ -1232,6 +1835,7 @@ class MainWindow(QMainWindow):
 
         self.images_dir_edit.clear()
         self.labels_dir_edit.clear()
+        self.image_name_search_edit.clear()
         self.images_dir_label.setText("图片目录：未加载")
         self.labels_dir_label.setText("标签目录：未加载")
 
@@ -1243,6 +1847,7 @@ class MainWindow(QMainWindow):
         self.image_list.blockSignals(False)
 
         self.issue_table.setRowCount(0)
+        self._clear_class_report_table()
         self.canvas.clear_view()
         self.image_meta_label.setText("当前图片：未加载")
         self._refresh_label_preview()
@@ -1253,54 +1858,66 @@ class MainWindow(QMainWindow):
 
     def _try_resolve_standard_dataset(self, images_dir: Path) -> tuple[Path, Path, Path, str] | None:
         try:
-            return resolve_dataset_roots_from_image_set(images_dir)
+            return resolve_dataset_roots_from_path(images_dir)
         except (FileNotFoundError, ValueError, OSError):
             return None
+
+    @staticmethod
+    def _resolved_active_paths(resolved) -> tuple[Path, Path]:
+        if resolved.active_set_name == ROOT_IMAGE_SET_NAME:
+            return resolved.images_root, resolved.labels_root
+        return resolved.images_root / resolved.active_set_name, resolved.labels_root / resolved.active_set_name
 
     def _load_manual_dataset(self, images_dir: Path, labels_dir: Path) -> None:
         self._start_manual_dataset_load(images_dir, labels_dir, prompt_for_classes=True)
 
-    def _require_standard_dataset_layout(self, action_text: str) -> bool:
-        if not self.manual_path_mode:
-            return True
-        QMessageBox.information(
-            self,
-            "\u5f53\u524d\u4e3a\u624b\u52a8\u76ee\u5f55\u6a21\u5f0f",
-            f"{action_text}\u4ecd\u4f9d\u8d56\u6807\u51c6 dataset/images/<split> \u4e0e dataset/labels/<split> \u7ed3\u6784\uff0c"
-            "\u8bf7\u5148\u52a0\u8f7d\u6807\u51c6\u7ed3\u6784\u7684\u6570\u636e\u96c6\u3002",
-        )
-        return False
+    def _require_standard_dataset_layout(self, action_text: str, allow_flat: bool = True) -> bool:
+        if self.manual_path_mode:
+            QMessageBox.information(
+                self,
+                "当前为手动目录模式",
+                f"{action_text} 需要先加载可识别的数据集结构。\n"
+                "请先加载 dataset/images/<split> + dataset/labels/<split> 或 dataset/images + dataset/labels。",
+            )
+            return False
+        if not allow_flat and self.dataset_layout_mode == DATASET_LAYOUT_FLAT:
+            QMessageBox.information(
+                self,
+                "当前为平铺数据集",
+                f"{action_text} 需要可独立命名的图片集子目录。\n"
+                "当前数据集为 dataset/images + dataset/labels 平铺结构，不包含可重命名的图片集子目录。",
+            )
+            return False
+        return True
 
     def load_dataset_dialog(self) -> None:
         start_dir = self.config.get("recent_images_dir", str(Path.cwd()))
-        selected = QFileDialog.getExistingDirectory(self, "选择图片集目录", start_dir)
+        selected = QFileDialog.getExistingDirectory(self, "选择数据集目录", start_dir)
         if not selected:
             return
-        images_dir = normalize_user_path(Path(selected))
-        resolved = self._try_resolve_standard_dataset(images_dir)
+        selected_path = normalize_user_path(Path(selected))
+        resolved = self._try_resolve_standard_dataset(selected_path)
         if resolved is None:
-            self.images_dir_edit.setText(str(images_dir))
-            self._show_status(
-                "\u6240\u9009\u56fe\u7247\u76ee\u5f55\u4e0d\u7b26\u5408\u6807\u51c6 images/labels \u7ed3\u6784\uff0c"
-                "\u8bf7\u518d\u624b\u52a8\u9009\u62e9\u6807\u7b7e\u76ee\u5f55\u540e\u70b9\u51fb\u201c\u5e94\u7528\u76ee\u5f55\u201d\u3002"
+            QMessageBox.warning(
+                self,
+                "路径错误",
+                "所选目录无法识别为数据集。\n"
+                "支持以下两种结构：\n"
+                "1. dataset/images/<split> 与 dataset/labels/<split>\n"
+                "2. dataset/images 与 dataset/labels",
             )
             return
-        dataset_root, images_root, labels_root, split_name = resolved
-        labels_dir = labels_root / split_name
+        images_dir, labels_dir = self._resolved_active_paths(resolved)
         self.images_dir_edit.setText(str(images_dir))
         self.labels_dir_edit.setText(str(labels_dir))
         self.config.set("recent_images_dir", str(images_dir))
         self.config.set("recent_labels_dir", str(labels_dir))
-        self._start_standard_dataset_load(dataset_root, images_root, labels_root, split_name)
-        try:
-            _, _, _, split_name = resolve_dataset_roots_from_image_set(images_dir)
-            labels_dir = images_dir.parent.parent / "labels" / split_name
-        except (FileNotFoundError, ValueError) as exc:
-            QMessageBox.warning(self, "路径错误", str(exc))
-            return
-        self.images_dir_edit.setText(str(images_dir))
-        self.labels_dir_edit.setText(str(labels_dir))
-        self.apply_dataset_paths()
+        self._start_standard_dataset_load(
+            resolved.dataset_root,
+            resolved.images_root,
+            resolved.labels_root,
+            resolved.active_set_name,
+        )
 
     def apply_dataset_paths(self) -> None:
         images_text = self.images_dir_edit.text().strip()
@@ -1359,25 +1976,6 @@ class MainWindow(QMainWindow):
         self.config.set("recent_images_dir", str(images_dir))
         self.config.set("recent_labels_dir", str(labels_dir))
         self._load_manual_dataset(images_dir, labels_dir)
-        return
-        if not images_text:
-            QMessageBox.warning(self, "路径错误", "请输入图片集目录。")
-            return
-        try:
-            dataset_root, images_root, labels_root, split_name = resolve_dataset_roots_from_image_set(Path(images_text))
-        except (FileNotFoundError, ValueError) as exc:
-            QMessageBox.warning(self, "路径错误", str(exc))
-            return
-        images_dir = images_root / split_name
-        labels_dir = labels_root / split_name
-        self.images_dir_edit.setText(str(images_dir))
-        self.labels_dir_edit.setText(str(labels_dir))
-        self.config.set("recent_images_dir", str(images_dir))
-        self.config.set("recent_labels_dir", str(labels_dir))
-        try:
-            self.load_dataset(dataset_root, images_root, labels_root, split_name)
-        except (FileNotFoundError, ValueError) as exc:
-            QMessageBox.warning(self, "加载失败", str(exc))
 
     def load_dataset(
         self,
@@ -1394,22 +1992,58 @@ class MainWindow(QMainWindow):
             active_set_name,
             prompt_for_classes=prompt_for_classes,
         )
-        return
-        self.manual_path_mode = False
-        self.dataset_root = dataset_root
-        self.images_root = images_root
-        self.labels_root = labels_root
-        self.image_sets = {name: (img_dir, lbl_dir) for name, img_dir, lbl_dir in discover_image_sets(images_root, labels_root)}
-        if active_set_name not in self.image_sets:
-            raise FileNotFoundError(f"未找到图片集：{active_set_name}")
-        self._populate_image_set_list(active_set_name)
-        self.load_image_set(active_set_name)
+
+    def _start_image_set_load(self, set_name: str) -> None:
+        if set_name not in self.image_sets:
+            QMessageBox.warning(self, "图片集错误", f"未找到图片集：{set_name}")
+            return
+        display_set_name = self._display_image_set_name(set_name)
+        self._load_token += 1
+        token = self._load_token
+        images_dir, labels_dir = self.image_sets[set_name]
+        self._show_load_progress_dialog("加载图片集", f"正在准备加载图片集：{display_set_name}")
+
+        def task(progress: Callable[[str, int, int], None]) -> ImageSetLoadResult:
+            return self._build_image_set_load_result(token, set_name, images_dir, labels_dir, progress=progress)
+
+        if not self._start_background_task(
+            "dataset",
+            task,
+            self._apply_image_set_load_result,
+            self._on_dataset_load_failed,
+            on_progress=self._update_load_progress,
+        ):
+            self._hide_load_progress_dialog()
+            QMessageBox.information(self, "正在加载", "当前已有图片集加载任务，请稍候。")
+            return
+        self.statusBar().showMessage(f"正在加载图片集 {display_set_name} ...")
+
+    def _apply_image_set_load_result(self, result: object) -> None:
+        if not isinstance(result, ImageSetLoadResult) or result.token != self._load_token:
+            return
+        display_set_name = self._display_image_set_name(result.set_name)
+        self.current_set_name = result.set_name
+        self.images_dir = result.images_dir
+        self.labels_dir = result.labels_dir
+        self.images_dir_edit.setText(str(result.images_dir))
+        self.labels_dir_edit.setText(str(result.labels_dir))
+        self.dataset_annotation_type = result.dataset_annotation_type
+        self.records = result.records
+
+        self.images_dir_label.setText(f"图片集目录：{result.images_dir}")
+        self.labels_dir_label.setText(f"标签集目录：{result.labels_dir}")
+        self.validation_issues = []
+        self.issue_table.setRowCount(0)
+        self._clear_class_report_table()
+        self.current_row = -1
+        self._update_dataset_info()
+        self._prepare_image_list_build(result, display_set_name)
 
     def _populate_image_set_list(self, active_set_name: str) -> None:
         self.image_set_list.blockSignals(True)
         self.image_set_list.clear()
         for set_name in self.image_sets:
-            item = QListWidgetItem(set_name)
+            item = QListWidgetItem(self._display_image_set_name(set_name))
             item.setData(Qt.ItemDataRole.UserRole, set_name)
             self.image_set_list.addItem(item)
             if set_name == active_set_name:
@@ -1423,58 +2057,22 @@ class MainWindow(QMainWindow):
 
     def load_image_set(self, set_name: str) -> None:
         self._start_image_set_load(set_name)
-        return
-        if set_name not in self.image_sets:
-            QMessageBox.warning(self, "图片集错误", f"未找到图片集：{set_name}")
-            return
-        self.current_set_name = set_name
-        images_dir, labels_dir = self.image_sets[set_name]
-        self.images_dir = images_dir
-        self.labels_dir = labels_dir
-        self.images_dir_edit.setText(str(images_dir))
-        self.labels_dir_edit.setText(str(labels_dir))
-        self.dataset_annotation_type = self._detect_dataset_annotation_type(labels_dir)
-        self.records = load_dataset_records(images_dir, labels_dir)
-        self.image_list.blockSignals(True)
-        self.image_list.clear()
-        for index, record in enumerate(self.records):
-            item = QListWidgetItem(record.image_path.name)
-            item.setData(Qt.ItemDataRole.UserRole, index)
-            pixmap = QPixmap(str(record.image_path))
-            if not pixmap.isNull():
-                icon = pixmap.scaled(96, 96, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                item.setIcon(QIcon(icon))
-            self.image_list.addItem(item)
-        self.image_list.blockSignals(False)
-        self._refresh_image_list_progress_marks()
-
-        self.images_dir_label.setText(f"图片集目录：{images_dir}")
-        self.labels_dir_label.setText(f"标签集目录：{labels_dir}")
-        self.validation_issues = []
-        self.issue_table.setRowCount(0)
-        self.current_row = -1
-        self._update_dataset_info()
-
-        if self.records:
-            self.image_list.setCurrentRow(0)
-            self.open_image_at_row(0)
-        else:
-            self.canvas.clear_view()
-            self.image_meta_label.setText("当前图片：未加载")
-            self._update_progress_summary()
-        self._sync_tool_with_dataset_type()
-        self.log(f"已加载图片集 {set_name}，图片 {len(self.records)} 张。")
 
     def _update_dataset_info(self) -> None:
-        selected_images = len(self.image_list.selectedItems())
+        selected_images = len(self._selected_image_indices())
         selected_sets = len(self._selected_image_set_names())
-        mode_text = "\u624b\u52a8\u76ee\u5f55" if self.manual_path_mode else "\u5f53\u524d\u56fe\u7247\u96c6"
-        current_name = self.current_set_name or "\u672a\u52a0\u8f7d"
+        if self.manual_path_mode:
+            mode_text = "手动目录"
+        elif self.dataset_layout_mode == DATASET_LAYOUT_FLAT:
+            mode_text = "平铺数据集"
+        else:
+            mode_text = "当前图片集"
+        current_name = self._display_image_set_name(self.current_set_name) if self.current_set_name else "未加载"
         annotated_count, total_count, percent = self._annotation_progress()
         self.dataset_info_label.setText(
-            f"{mode_text}\uff1a{current_name} | \u56fe\u7247 {len(self.records)} \u5f20 | "
-            f"\u5df2\u6807\u6ce8 {annotated_count}/{total_count} ({percent}%) | "
-            f"\u5df2\u9009\u56fe\u7247\u96c6 {selected_sets} \u4e2a | \u5df2\u9009\u56fe\u7247 {selected_images} \u5f20"
+            f"{mode_text}：{current_name} | 图片 {len(self.records)} 张 | "
+            f"已标注 {annotated_count}/{total_count} ({percent}%) | "
+            f"已选图片集 {selected_sets} 个 | 已选图片 {selected_images} 张"
         )
         self._update_progress_summary()
 
@@ -1493,46 +2091,47 @@ class MainWindow(QMainWindow):
             return [self.current_set_name]
         return sorted(set(names))
 
-    def _reload_current_image_set(self) -> None:
-        if not self.current_set_name:
-            return
-        if self.manual_path_mode:
-            self._start_manual_dataset_load(self.images_dir, self.labels_dir, prompt_for_classes=False)
-            return
-        if not safe_exists(self.images_root) or not safe_exists(self.labels_root):
-            return
-        self.load_dataset(self.dataset_root, self.images_root, self.labels_root, self.current_set_name, prompt_for_classes=False)
-
     def open_image_at_row(self, row: int) -> None:
         if row < 0 or row >= len(self.records):
             return
         record = self.records[row]
-        raw = cv2.imread(str(record.image_path))
-        if raw is None:
-            QMessageBox.warning(self, "读取失败", f"无法读取图片：{record.image_path}")
-            return
-        image_size = (raw.shape[1], raw.shape[0])
         label_path = ensure_label_path(self.images_dir, self.labels_dir, record.image_path)
-        ann_type, annotations, issues = parse_yolo_label_file(label_path, image_size, self.class_defs)
         record.label_path = label_path
-        record.ann_type = ann_type
-        record.annotations = annotations
-        record.annotated = bool(annotations)
-        record.issues = issues
         self.current_row = row
         self._refresh_label_preview(label_path)
-        self._loading_image = True
-        self.canvas.load_image(record.image_path, annotations)
-        self.canvas.reset_zoom()
-        self._loading_image = False
+        try:
+            rgb_image, image_size = load_rgb_image(record.image_path)
+            ann_type, annotations, issues = parse_yolo_label_file(label_path, image_size, self.class_defs)
+            record.ann_type = ann_type
+            record.annotations = annotations
+            record.annotated = bool(annotations)
+            record.issues = issues
+            self._loading_image = True
+            self.canvas.load_image_data(record.image_path, rgb_image, annotations)
+            self.canvas.reset_zoom()
+        except Exception as exc:
+            self._loading_image = False
+            self.canvas.clear_view()
+            record.ann_type = None
+            record.annotations = []
+            record.annotated = False
+            record.issues = [format_exception_message(exc)]
+            self.image_meta_label.setText(f"当前图片：{record.image_path.name} | 打开失败")
+            self._update_image_list_item_state(row)
+            self._update_progress_summary()
+            self.log(f"打开图片失败：{record.image_path} | {format_exception_message(exc)}")
+            QMessageBox.warning(self, "读取失败", f"无法打开图片：{record.image_path}\\n{format_exception_message(exc)}")
+            return
+        finally:
+            self._loading_image = False
         ann_name = ann_type.value if ann_type else "未标注"
         self.image_meta_label.setText(
-            f"当前图片：{record.image_path.name} | 尺寸：{image_size[0]}x{image_size[1]} | 标注数：{len(annotations)} | 类型：{ann_name}"
+            f"?????{record.image_path.name} | ???{image_size[0]}x{image_size[1]} | ????{len(annotations)} | ???{ann_name}"
         )
         self._update_image_list_item_state(row)
         self._update_progress_summary()
         if issues:
-            self.log(f"{record.image_path.name} 存在标签问题：{'；'.join(issues)}")
+            self.log(f"{record.image_path.name} ???????{'?'.join(issues)}")
 
     def _on_canvas_annotations_changed(self, annotations: list) -> None:
         if self._loading_image or self.current_row < 0:
@@ -1584,10 +2183,64 @@ class MainWindow(QMainWindow):
         row = min(len(self.records) - 1, self.image_list.currentRow() + 1)
         self.image_list.setCurrentRow(row)
 
+    def _find_record_row_by_image_name(self, query: str) -> tuple[int, bool]:
+        normalized = query.strip().casefold()
+        if not normalized:
+            return -1, False
+        partial_row = -1
+        for index, record in enumerate(self.records):
+            file_name = record.image_path.name.casefold()
+            file_stem = record.image_path.stem.casefold()
+            if normalized == file_name or normalized == file_stem:
+                return index, True
+            if partial_row < 0 and (normalized in file_name or normalized in file_stem):
+                partial_row = index
+        return partial_row, False
+
+    def _focus_image_row(self, row: int) -> None:
+        if row < 0 or row >= len(self.records):
+            return
+        previous_row = self.image_list.currentRow()
+        self.image_list.setCurrentRow(row)
+        item = self.image_list.item(row)
+        if item is not None:
+            self.image_list.scrollToItem(item)
+        self.image_list.setFocus()
+        if row == previous_row:
+            self.open_image_at_row(row)
+
+    def locate_image_by_name(self) -> None:
+        if not self.records:
+            QMessageBox.information(self, "提示", "请先加载数据集。")
+            return
+        query = self.image_name_search_edit.text().strip()
+        if not query:
+            QMessageBox.information(self, "提示", "请输入要定位的图片名。")
+            return
+        row, exact_match = self._find_record_row_by_image_name(query)
+        if row < 0:
+            QMessageBox.information(self, "定位结果", f"未找到图片：{query}")
+            return
+        self._focus_image_row(row)
+        target_name = self.records[row].image_path.name
+        match_text = "精确匹配" if exact_match else "模糊匹配"
+        self.statusBar().showMessage(f"已定位到图片：{target_name}（{match_text}）", 5000)
+        self.log(f"已按图片名定位：{target_name}（{match_text}）")
+
     def _is_record_annotated(self, record) -> bool:
         if record.annotations:
             return True
-        return bool(getattr(record, "annotated", False))
+        return bool(getattr(record, "annotated", False)) or self._record_has_label_file(record)
+
+    def _record_has_label_file(self, record) -> bool:
+        """Return True if the record has a label file on disk (even if empty)."""
+        label_path = getattr(record, "label_path", None)
+        if label_path is None:
+            return False
+        try:
+            return label_path.exists()
+        except OSError:
+            return False
 
     def _annotation_progress(self) -> tuple[int, int, int]:
         total = len(self.records)
@@ -1761,6 +2414,21 @@ class MainWindow(QMainWindow):
         if changed:
             self.log(f"右侧面板已更新选中标注类别为 {self.selected_ann_class_combo.currentText()}")
 
+    def _on_click_relabel_class_changed(self) -> None:
+        if self._syncing_click_relabel_combo:
+            return
+        self._sync_click_relabel_mode()
+
+    def _on_click_relabel_toggled(self, checked: bool) -> None:
+        if checked and self.click_relabel_class_combo.currentData() is None:
+            self.click_relabel_toggle_button.setChecked(False)
+            return
+        self._sync_click_relabel_mode()
+        if checked:
+            self.log(f"已开启点击改类模式，目标类别：{self.click_relabel_class_combo.currentText()}")
+        else:
+            self.log("已退出点击改类模式。")
+
     def _detect_dataset_annotation_type(self, labels_dir: Path) -> AnnotationType | None:
         found_types: set[AnnotationType] = set()
         first_found: AnnotationType | None = None
@@ -1892,6 +2560,20 @@ class MainWindow(QMainWindow):
         self.config.set("annotation_line_width", round(self.annotation_line_width, 1))
         self.log(f"标注线宽已设置为 {self.annotation_line_width:.1f}px")
 
+    def show_visual_enhancement_dialog(self) -> None:
+        dialog = VisualEnhancementDialog(self.display_saturation, self.display_contrast, self)
+        dialog.saturation_slider.valueChanged.connect(self._on_display_saturation_changed)
+        dialog.contrast_slider.valueChanged.connect(self._on_display_contrast_changed)
+        dialog.exec()
+
+    def _on_display_saturation_changed(self, value: int) -> None:
+        self.display_saturation = int(value)
+        self.canvas.set_visual_enhancement(self.display_saturation, self.display_contrast)
+
+    def _on_display_contrast_changed(self, value: int) -> None:
+        self.display_contrast = int(value)
+        self.canvas.set_visual_enhancement(self.display_saturation, self.display_contrast)
+
     def run_validation(self) -> None:
         if not safe_exists(self.images_dir):
             QMessageBox.information(self, "提示", "请先加载数据集。")
@@ -1901,17 +2583,46 @@ class MainWindow(QMainWindow):
             return
         self._validation_token += 1
         token = self._validation_token
+        self._show_validation_progress_dialog("正在准备校验当前图片集...")
 
-        def task() -> tuple[int, list[ValidationIssue]]:
-            issues = validate_dataset(
-                self.images_dir,
-                self.labels_dir,
-                self.class_defs,
-                self.dataset_keypoint_count,
+        images_dir = self.images_dir
+        labels_dir = self.labels_dir
+        class_defs = list(self.class_defs)
+        dataset_keypoint_count = self.dataset_keypoint_count
+        report_targets = self._validation_report_targets()
+
+        def task(progress: Callable[[str, int, int], None]) -> ValidationRunResult:
+            validation_result = validate_dataset_with_class_counts(
+                images_dir,
+                labels_dir,
+                class_defs,
+                dataset_keypoint_count,
+                progress=progress,
             )
-            return token, issues
+            class_image_counts_by_set: dict[str, dict[int, int]] = {}
+            total_reports = len(report_targets)
+            for index, (set_name, report_images_dir, report_labels_dir) in enumerate(report_targets, start=1):
+                if report_images_dir == images_dir and report_labels_dir == labels_dir:
+                    class_image_counts_by_set[set_name] = validation_result.class_image_counts
+                    progress(f"正在汇总类别图片数：{self._display_image_set_name(set_name)}", index, total_reports)
+                    continue
+                class_image_counts_by_set[set_name] = collect_class_image_counts(
+                    report_images_dir,
+                    report_labels_dir,
+                    progress=progress,
+                    progress_message=f"正在汇总类别图片数：{self._display_image_set_name(set_name)}",
+                )
+                progress(f"正在汇总类别图片数：{self._display_image_set_name(set_name)}", index, total_reports)
+            return ValidationRunResult(token, validation_result.issues, class_image_counts_by_set)
 
-        if not self._start_background_task("validation", task, self._apply_validation_result, self._on_validation_failed):
+        if not self._start_background_task(
+            "validation",
+            task,
+            self._apply_validation_result,
+            self._on_validation_failed,
+            on_progress=self._update_validation_progress,
+        ):
+            self._hide_validation_progress_dialog()
             QMessageBox.information(self, "正在校验", "当前已有校验任务，请稍候。")
             return
         self.statusBar().showMessage("正在校验当前图片集...")
@@ -1938,25 +2649,30 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"校验完成，共发现 {len(self.validation_issues)} 个问题。")
 
     def _apply_validation_result(self, result: object) -> None:
-        if not isinstance(result, tuple) or len(result) != 2:
+        if not isinstance(result, ValidationRunResult):
             return
-        token, issues = result
-        if token != self._validation_token:
+        if result.token != self._validation_token:
             return
-        self.validation_issues = issues
-        self.issue_table.setRowCount(0)
-        for issue in self.validation_issues:
-            row = self.issue_table.rowCount()
-            self.issue_table.insertRow(row)
-            self.issue_table.setItem(row, 0, QTableWidgetItem(issue.severity))
-            self.issue_table.setItem(row, 1, QTableWidgetItem(issue.code))
-            self.issue_table.setItem(row, 2, QTableWidgetItem(issue.file_path.name))
-            self.issue_table.setItem(row, 3, QTableWidgetItem(str(issue.line_no)))
-            self.issue_table.setItem(row, 4, QTableWidgetItem(issue.message))
+        self._hide_validation_progress_dialog()
+        self.validation_issues = result.issues
+        self._populate_issue_table()
+        self._populate_class_report_table(result.class_image_counts_by_set)
         self.log(f"校验完成，共发现 {len(self.validation_issues)} 个问题。")
         self.statusBar().showMessage(f"校验完成，共发现 {len(self.validation_issues)} 个问题。", 5000)
 
+        black_image_issues = [issue for issue in self.validation_issues if issue.code == "black_image"]
+        if black_image_issues:
+            sample_names = "、".join(issue.file_path.name for issue in black_image_issues[:5])
+            suffix = "" if len(black_image_issues) <= 5 else f"\n等共 {len(black_image_issues)} 张图片。"
+            QMessageBox.critical(
+                self,
+                "校验发现全黑图片",
+                "一键校验发现全黑图片，请检查数据是否损坏或导出异常。\n\n"
+                f"{sample_names}{suffix}",
+            )
+
     def _on_validation_failed(self, message: str) -> None:
+        self._hide_validation_progress_dialog()
         self.statusBar().showMessage("校验失败", 5000)
         QMessageBox.warning(self, "校验失败", message)
 
@@ -1970,7 +2686,7 @@ class MainWindow(QMainWindow):
             return
         for index, record in enumerate(self.records):
             if record.image_path == target:
-                self.image_list.setCurrentRow(index)
+                self._focus_image_row(index)
                 self.log(f"已定位问题图片：{target.name}")
                 return
         QMessageBox.information(self, "定位结果", f"异常文件：{target}")
@@ -1992,9 +2708,19 @@ class MainWindow(QMainWindow):
         self._reload_current_image_set()
         self.run_validation()
 
+    def _selected_image_indices(self) -> list[int]:
+        indices: list[int] = []
+        for row in range(self.image_list.count()):
+            item = self.image_list.item(row)
+            if item is None or item.checkState() != Qt.CheckState.Checked:
+                continue
+            index = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(index, int) and 0 <= index < len(self.records):
+                indices.append(index)
+        return sorted(indices)
+
     def _selected_image_paths(self) -> list[Path]:
-        indices = sorted({item.data(Qt.ItemDataRole.UserRole) for item in self.image_list.selectedItems()})
-        return [self.records[index].image_path for index in indices if 0 <= index < len(self.records)]
+        return [self.records[index].image_path for index in self._selected_image_indices()]
 
     def delete_selected_images(self) -> None:
         image_paths = self._selected_image_paths()
@@ -2009,6 +2735,62 @@ class MainWindow(QMainWindow):
             if deleted:
                 self.log(f"已删除文件：{', '.join(item.name for item in deleted)}")
         self._reload_current_image_set()
+
+    def generate_empty_labels(self) -> None:
+        """Generate empty label files for selected images.
+
+        Scans all selected images in the current image list. If an image already
+        has a label file (empty or not), it is reported as a conflict and skipped.
+        Only images that have no label file at all get a new empty .txt label file.
+        """
+        image_paths = self._selected_image_paths()
+        if not image_paths:
+            QMessageBox.information(self, "提示", "请先在左侧选中要生成空标签的图片。")
+            return
+
+        conflicts: list[str] = []
+        created = 0
+        skipped = 0
+
+        for image_path in image_paths:
+            label_path = self.labels_dir / f"{image_path.stem}.txt"
+            if label_path.exists():
+                conflicts.append(image_path.name)
+                skipped += 1
+                continue
+            # Create empty label file
+            try:
+                ensure_directory(self.labels_dir, "标签目录")
+                label_path.write_text("", encoding="utf-8")
+                created += 1
+            except (OSError, PermissionError) as exc:
+                self.log(f"无法为 {image_path.name} 创建空标签：{format_exception_message(exc)}")
+                skipped += 1
+                continue
+
+        summary_parts = []
+        if created:
+            summary_parts.append(f"成功生成 {created} 个空标签")
+        if skipped:
+            summary_parts.append(f"跳过 {skipped} 个已有标签文件的图片")
+        if conflicts:
+            summary_parts.append("以下图片已有标签文件：\n" + "\n".join(conflicts[:20]))
+            if len(conflicts) > 20:
+                summary_parts[-1] += f"\n... 共 {len(conflicts)} 张图片已有标签文件。"
+            QMessageBox.warning(
+                self,
+                "部分图片已有标签文件",
+                f"共 {len(conflicts)} 张图片已有标签文件（含空标签），已跳过。\n\n"
+                + "\n".join(conflicts[:15])
+                + ("\n..." if len(conflicts) > 15 else ""),
+            )
+
+        message = " | ".join(summary_parts) if summary_parts else "没有需要生成空标签的图片。"
+        self.log(message)
+        self.statusBar().showMessage(message, 10000)
+
+        if created:
+            self._reload_current_image_set()
 
     def copy_or_move_selected(self, move: bool) -> None:
         if not self._require_standard_dataset_layout("\u6279\u91cf\u590d\u5236/\u79fb\u52a8"):
@@ -2077,6 +2859,9 @@ class MainWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         train_ratio, val_ratio = dialog.ratios()
+        if train_ratio <= 0 or val_ratio <= 0:
+            QMessageBox.warning(self, "比例错误", "训练集与验证集比例都必须大于 0。")
+            return
         if train_ratio + val_ratio > 1.0:
             QMessageBox.warning(self, "比例错误", "训练集与验证集比例之和不能大于 1。")
             return
@@ -2140,6 +2925,320 @@ class MainWindow(QMainWindow):
         for message in logs:
             self.log(message)
 
+    def _populate_image_set_list(self, active_set_name: str) -> None:
+        self.image_set_list.blockSignals(True)
+        self.image_set_list.clear()
+        for set_name in self.image_sets:
+            item = QListWidgetItem(self._display_image_set_name(set_name))
+            item.setData(Qt.ItemDataRole.UserRole, set_name)
+            self.image_set_list.addItem(item)
+            if set_name == active_set_name:
+                item.setSelected(True)
+        for index in range(self.image_set_list.count()):
+            item = self.image_set_list.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == active_set_name:
+                self.image_set_list.setCurrentRow(index)
+                break
+        self.image_set_list.blockSignals(False)
+
+    def _update_dataset_info(self) -> None:
+        selected_images = len(self._selected_image_indices())
+        selected_sets = len(self._selected_image_set_names())
+        if self.manual_path_mode:
+            mode_text = "手动目录"
+        elif self.dataset_layout_mode == DATASET_LAYOUT_FLAT:
+            mode_text = "平铺数据集"
+        else:
+            mode_text = "当前图片集"
+        current_name = self._display_image_set_name(self.current_set_name) if self.current_set_name else "未加载"
+        annotated_count, total_count, percent = self._annotation_progress()
+        self.dataset_info_label.setText(
+            f"{mode_text}：{current_name} | 图片 {len(self.records)} 张 | "
+            f"已标注 {annotated_count}/{total_count} ({percent}%) | "
+            f"已选图片集 {selected_sets} 个 | 已选图片 {selected_images} 张"
+        )
+        self._update_progress_summary()
+
+    def _clear_class_report_table(self) -> None:
+        self.class_report_summary_label.setText("类别图片数报告：未生成")
+        self.class_report_table.clear()
+        self.class_report_table.setRowCount(0)
+        self.class_report_table.setColumnCount(0)
+
+    def _populate_issue_table(self) -> None:
+        self.issue_table.setRowCount(0)
+        for issue in self.validation_issues:
+            row = self.issue_table.rowCount()
+            self.issue_table.insertRow(row)
+            self.issue_table.setItem(row, 0, QTableWidgetItem(issue.severity))
+            self.issue_table.setItem(row, 1, QTableWidgetItem(issue.code))
+            self.issue_table.setItem(row, 2, QTableWidgetItem(issue.file_path.name))
+            self.issue_table.setItem(row, 3, QTableWidgetItem(str(issue.line_no)))
+            self.issue_table.setItem(row, 4, QTableWidgetItem(issue.message))
+
+    def _validation_report_targets(self) -> list[tuple[str, Path, Path]]:
+        if self.manual_path_mode:
+            if safe_exists(self.images_dir):
+                return [(self.current_set_name or "manual", self.images_dir, self.labels_dir)]
+            return []
+        if self.dataset_layout_mode == DATASET_LAYOUT_SPLIT and self.image_sets:
+            preferred_order = ["train", "val"]
+            ordered_names = [name for name in preferred_order if name in self.image_sets]
+            ordered_names.extend(name for name in self.image_sets if name not in ordered_names)
+            return [(name, *self.image_sets[name]) for name in ordered_names]
+        if self.current_set_name and self.current_set_name in self.image_sets:
+            images_dir, labels_dir = self.image_sets[self.current_set_name]
+            return [(self.current_set_name, images_dir, labels_dir)]
+        if safe_exists(self.images_dir):
+            fallback_name = self.current_set_name or ROOT_IMAGE_SET_NAME
+            return [(fallback_name, self.images_dir, self.labels_dir)]
+        return []
+
+    def _populate_class_report_table(self, class_image_counts_by_set: dict[str, dict[int, int]]) -> None:
+        ordered_set_names = list(class_image_counts_by_set.keys())
+        known_class_names = {item.class_id: item.name for item in self.class_defs}
+        class_ids = sorted(
+            set(known_class_names.keys()).union(
+                class_id
+                for set_counts in class_image_counts_by_set.values()
+                for class_id in set_counts
+            )
+        )
+        if not ordered_set_names or not class_ids:
+            self._clear_class_report_table()
+            self.class_report_summary_label.setText("类别图片数报告：当前没有可统计的类别图片。")
+            return
+
+        headers = ["类别序号", "类别名称"]
+        headers.extend(f"{self._display_image_set_name(set_name)}图片张数" for set_name in ordered_set_names)
+        headers.append("合计图片张数")
+
+        self.class_report_table.clear()
+        self.class_report_table.setColumnCount(len(headers))
+        self.class_report_table.setHorizontalHeaderLabels(headers)
+        self.class_report_table.setRowCount(0)
+
+        for class_id in class_ids:
+            row = self.class_report_table.rowCount()
+            self.class_report_table.insertRow(row)
+            self.class_report_table.setItem(row, 0, QTableWidgetItem(str(class_id)))
+            self.class_report_table.setItem(row, 1, QTableWidgetItem(known_class_names.get(class_id, f"class_{class_id}")))
+            class_total = 0
+            for column, set_name in enumerate(ordered_set_names, start=2):
+                count = class_image_counts_by_set.get(set_name, {}).get(class_id, 0)
+                class_total += count
+                self.class_report_table.setItem(row, column, QTableWidgetItem(str(count)))
+            self.class_report_table.setItem(row, len(headers) - 1, QTableWidgetItem(str(class_total)))
+
+        self.class_report_summary_label.setText(
+            f"类别图片数报告：共 {len(class_ids)} 个类别，已按图片集统计对应图片张数。"
+        )
+
+    def _reload_current_image_set(self) -> None:
+        if not self.current_set_name:
+            return
+        if self.manual_path_mode:
+            self._start_manual_dataset_load(self.images_dir, self.labels_dir, prompt_for_classes=False)
+            return
+        if not safe_exists(self.images_root) or not safe_exists(self.labels_root):
+            return
+        self.load_dataset(self.dataset_root, self.images_root, self.labels_root, self.current_set_name, prompt_for_classes=False)
+
+    def apply_dataset_paths(self) -> None:
+        images_text = self.images_dir_edit.text().strip()
+        if not images_text:
+            QMessageBox.warning(self, "路径错误", "请输入图片目录。")
+            return
+        images_dir = normalize_user_path(Path(images_text))
+        try:
+            ensure_directory(images_dir, "图片目录")
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            QMessageBox.warning(self, "路径错误", str(exc))
+            return
+
+        labels_text = self.labels_dir_edit.text().strip()
+        resolved = self._try_resolve_standard_dataset(images_dir)
+        if resolved is not None:
+            resolved_images_dir, resolved_labels_dir = self._resolved_active_paths(resolved)
+            if not labels_text or normalize_user_path(Path(labels_text)) == resolved_labels_dir:
+                self.images_dir_edit.setText(str(resolved_images_dir))
+                self.labels_dir_edit.setText(str(resolved_labels_dir))
+                self.config.set("recent_images_dir", str(resolved_images_dir))
+                self.config.set("recent_labels_dir", str(resolved_labels_dir))
+                self._start_standard_dataset_load(
+                    resolved.dataset_root,
+                    resolved.images_root,
+                    resolved.labels_root,
+                    resolved.active_set_name,
+                )
+                return
+
+        if not labels_text:
+            QMessageBox.warning(
+                self,
+                "路径错误",
+                "当前图片目录无法自动识别为支持的数据集结构，请手动选择标签目录后再应用。",
+            )
+            return
+
+        labels_dir = normalize_user_path(Path(labels_text))
+        try:
+            ensure_directory(labels_dir, "标签目录", allow_missing=True)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            QMessageBox.warning(self, "路径错误", str(exc))
+            return
+        self.images_dir_edit.setText(str(images_dir))
+        self.labels_dir_edit.setText(str(labels_dir))
+        self.config.set("recent_images_dir", str(images_dir))
+        self.config.set("recent_labels_dir", str(labels_dir))
+        self._load_manual_dataset(images_dir, labels_dir)
+
+    def copy_or_move_selected(self, move: bool) -> None:
+        if not self._require_standard_dataset_layout("复制/移动选中图片"):
+            return
+        image_paths = self._selected_image_paths()
+        if not image_paths:
+            QMessageBox.information(self, "提示", "请先在左下方图片列表中选中要处理的图片。")
+            return
+        target_root = QFileDialog.getExistingDirectory(self, "选择目标数据集目录", self.config.get("recent_export_dir", str(Path.cwd())))
+        if not target_root:
+            return
+        target_root_path = Path(target_root)
+        try:
+            target_images_dir, target_labels_dir = resolve_target_pair_dirs(
+                target_root_path,
+                self.dataset_layout_mode,
+                self.current_set_name,
+            )
+            logs = copy_or_move_pairs(
+                image_paths,
+                self.labels_dir,
+                target_images_dir,
+                target_labels_dir,
+                move=move,
+            )
+        except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
+            QMessageBox.warning(self, "操作失败", str(exc))
+            return
+        self.config.set("recent_export_dir", str(target_root_path))
+        for message in logs:
+            self.log(message)
+        if move:
+            self._reload_current_image_set()
+
+    def rename_selected_images(self) -> None:
+        image_paths = self._selected_image_paths()
+        if not image_paths:
+            QMessageBox.information(self, "提示", "请先在左下方图片列表中选中要重命名的图片。")
+            return
+        prefix, ok = QInputDialog.getText(self, "批量重命名", "请输入文件名前缀")
+        if not ok or not prefix.strip():
+            return
+        start_index, ok = QInputDialog.getInt(self, "起始编号", "请输入起始编号", 1, 1, 999999)
+        if not ok:
+            return
+        try:
+            logs = batch_rename_pairs(image_paths, self.labels_dir, prefix.strip(), start_index)
+        except (FileNotFoundError, FileExistsError, OSError) as exc:
+            QMessageBox.warning(self, "操作失败", str(exc))
+            return
+        for message in logs:
+            self.log(message)
+        self._reload_current_image_set()
+
+    def split_current_dataset(self) -> None:
+        if not self._require_standard_dataset_layout("数据集拆分"):
+            return
+        set_names = self._selected_image_set_names()
+        if not set_names:
+            QMessageBox.information(self, "提示", "请先在左侧选择要拆分的图片集。")
+            return
+        dialog = SplitDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        train_ratio, val_ratio = dialog.ratios()
+        if train_ratio <= 0 or val_ratio <= 0:
+            QMessageBox.warning(self, "比例错误", "训练集与验证集比例都必须大于 0。")
+            return
+        if train_ratio + val_ratio > 1.0:
+            QMessageBox.warning(self, "比例错误", "训练集与验证集比例之和不能大于 1。")
+            return
+        output_dir = QFileDialog.getExistingDirectory(self, "选择拆分输出目录", self.config.get("recent_export_dir", str(Path.cwd())))
+        if not output_dir:
+            return
+        try:
+            logs = split_image_sets(set_names, self.image_sets, Path(output_dir), train_ratio, val_ratio)
+        except (FileNotFoundError, ValueError) as exc:
+            QMessageBox.warning(self, "操作失败", str(exc))
+            return
+        self.config.set("recent_export_dir", output_dir)
+        for message in logs:
+            self.log(message)
+
+    def merge_other_datasets(self) -> None:
+        if not self._require_standard_dataset_layout("数据集合并"):
+            return
+        set_names = self._selected_image_set_names()
+        if not set_names:
+            QMessageBox.information(self, "提示", "请先在左侧选择要合并的图片集。")
+            return
+        sources: list[Path] = []
+        while True:
+            selected = QFileDialog.getExistingDirectory(self, "选择待合并数据集目录", self.config.get("recent_export_dir", str(Path.cwd())))
+            if not selected:
+                break
+            sources.append(Path(selected))
+            if QMessageBox.question(self, "继续添加", "是否继续添加更多数据集？") != QMessageBox.StandardButton.Yes:
+                break
+        if not sources:
+            return
+        output_dir = QFileDialog.getExistingDirectory(self, "选择合并输出目录", self.config.get("recent_export_dir", str(Path.cwd())))
+        if not output_dir:
+            return
+        try:
+            logs = merge_datasets(
+                sources,
+                Path(output_dir),
+                set_names=set_names,
+                expected_layout_mode=self.dataset_layout_mode,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            QMessageBox.warning(self, "合并失败", str(exc))
+            return
+        self.config.set("recent_export_dir", output_dir)
+        for message in logs:
+            self.log(message)
+
+    def export_current_dataset(self) -> None:
+        if not self._require_standard_dataset_layout("导出选中图片"):
+            return
+        image_paths = self._selected_image_paths()
+        if not image_paths:
+            QMessageBox.information(self, "提示", "请先在左下方图片列表中选中要导出的图片。")
+            return
+        output_dir = QFileDialog.getExistingDirectory(self, "选择导出目录", self.config.get("recent_export_dir", str(Path.cwd())))
+        if not output_dir:
+            return
+        try:
+            target_images_dir, target_labels_dir = resolve_target_pair_dirs(
+                Path(output_dir),
+                self.dataset_layout_mode,
+                self.current_set_name,
+            )
+            logs = copy_or_move_pairs(
+                image_paths,
+                self.labels_dir,
+                target_images_dir,
+                target_labels_dir,
+                move=False,
+            )
+        except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return
+        self.config.set("recent_export_dir", output_dir)
+        for message in logs:
+            self.log(message)
+
     def _delete_context(self) -> None:
         if self.canvas.has_selection():
             self.canvas.delete_selected()
@@ -2156,43 +3255,27 @@ class MainWindow(QMainWindow):
         guide_text = QTextEdit()
         guide_text.setReadOnly(True)
         guide_text.setPlainText(
-            "数据工具页所有操作默认都基于左侧“图片集”列表中选中的图片集进行，标签集会按同名目录自动同步处理。\n\n"
-            "1. 一键校验\n"
-            "先加载一个符合 dataset/images/<图片集> 与 dataset/labels/<图片集> 结构的数据集。\n"
-            "点击“一键校验”后，程序会检查当前图片集中图片与标签是否一一对应，以及标签格式是否合法。\n"
-            "结果会显示在下方问题表格中，双击问题项可定位。\n\n"
-            "2. 删除异常文件\n"
-            "先执行“一键校验”，在问题表格中选中异常项。\n"
-            "点击“删除异常文件”后，会同时删除异常文件及其绑定文件，例如删图片时同步删标签，删标签时同步删图片。\n\n"
-            "3. 删除所选图片\n"
-            "该功能按当前图片列表中的选中图片执行，不按图片集执行。\n"
-            "在左下方图片列表中选中若干图片后点击此按钮，会同步删除对应标签文件。\n\n"
-            "4. 批量复制\n"
-            "先在左侧“图片集”列表中多选要复制的图片集，例如 train、val。\n"
-            "点击“批量复制”，再选择目标数据集根目录。\n"
-            "程序会把 source/images/<图片集> 复制到 target/images/<图片集>，同时把对应标签集复制到 target/labels/<图片集>。\n"
-            "如果目标中已存在同名图片集或标签集，会直接报错。\n\n"
-            "5. 批量移动\n"
-            "操作流程与批量复制相同，但源数据集中的图片集和标签集会被一起移走。\n"
-            "建议移动前先确认目标目录结构正确，并检查是否存在同名图片集。\n\n"
-            "6. 批量重命名\n"
-            "先在左侧“图片集”列表中多选要重命名的图片集。\n"
-            "点击“批量重命名”，输入前缀和起始编号后，程序会把 images/<旧名> 与 labels/<旧名> 同步改名为新的图片集名称。\n"
-            "例如前缀为 sample，起始编号为 1，则会变成 sample_0001、sample_0002。\n\n"
-            "7. 数据集拆分\n"
-            "先在左侧选择一个或多个图片集，点击“数据集拆分”。\n"
-            "输入 train/val 比例并选择输出目录后，程序会把选中图片集中的全部图片汇总，再按比例拆分到输出目录的 images/train、images/val、images/test 与对应 labels 子目录中。\n\n"
-            "8. 数据集合并\n"
-            "先在左侧选择要参与合并的图片集名称，例如 train、val。\n"
-            "点击“数据集合并”后，依次选择待合并的数据集根目录，再选择输出目录。\n"
-            "程序会从每个源数据集中读取同名图片集，并合并到目标目录的 images/<图片集> 与 labels/<图片集> 中。\n"
-            "如果某个源数据集缺少对应图片集或标签集，会直接报错。\n\n"
-            "9. 导出当前数据集\n"
-            "先在左侧选择一个或多个图片集，点击“导出当前数据集”。\n"
-            "程序会把这些图片集及其同名标签集复制到你选择的目标数据集根目录中，不会修改源数据。\n\n"
+            "数据工具会优先读取当前加载的数据集结构，现支持两种自动识别格式：\n\n"
+            "1. 分集结构\n"
+            "dataset/images/<图片集>\n"
+            "dataset/labels/<图片集>\n\n"
+            "2. 平铺结构\n"
+            "dataset/images\n"
+            "dataset/labels\n\n"
+            "加载说明\n"
+            "- 顶部目录选择支持从 dataset 根目录、dataset/images 或 dataset/images/<split> 自动识别。\n"
+            "- 如果图片目录本身不符合以上两种结构，仍可手动指定图片目录和标签目录作为当前活动目录对。\n\n"
+            "工具行为\n"
+            "- 一键校验、删除选中图片：对当前活动图片目录生效，分集和平铺都可用；一键校验还会同时刷新下方的类别图片数报告表。\n"
+            "- 复制选中图片、移动选中图片、导出选中图片：按左下方图片列表中的选中图片工作，并把图片与同名标签写入目标数据集的对应目录。\n"
+            "- 对于分集结构，目标目录会使用当前图片集名称对应的 `images/<split>` 与 `labels/<split>`；对于平铺结构，目标目录会使用 `images/` 与 `labels/`。\n"
+            "- 数据集拆分：会把所选图片集中的全部图片汇总后，仅输出到 images/train、images/val 与对应 labels 子目录；train 与 val 的输入比例之和仍需小于等于 1，剩余比例不再单独生成 test。拆分时会优先按每张图片包含的类别做分层，让各类别出现在 train/val 中的图片数尽量贴近目标比例；若同类目标框数量差异较大，再用标签实例数做次级平衡。\n"
+            "- 数据集合并：源数据集和当前数据集需要是同一种结构，程序会按同名图片集或平铺根目录读取。\n"
+            "- 重命名选中图片：按左下方图片列表中的选中图片工作，并同步重命名对应标签。\n"
+            "- 生成空标签：按左下方图片列表中的选中图片工作，为没有标签文件的图片创建空标签供训练使用；已有标签内容的图片会被跳过并提示。\n\n"
             "注意事项\n"
-            "- 目录结构固定为 dataset/images/<图片集> 与 dataset/labels/<图片集>。\n"
-            "- 批量复制、移动、重命名、拆分、合并、导出都以左侧“图片集”选中项为准。\n"
+            "- 平铺结构在左侧会显示为单一图片集[全部图片]。\n"
+            "- 复制、移动、重命名、拆分、合并、导出都以左侧[图片集]选中项为准。\n"
             "- 删除所选图片是按下方图片列表中的单张图片执行。\n"
             "- 如果程序提示找不到对应标签集、图片集或目标同名目录，请先检查目录结构。"
         )
